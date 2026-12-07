@@ -11,6 +11,50 @@ def make_polygon_geojson(lat_lng_ring):
     return {"type": "Polygon", "coordinates": [coords]}
 
 
+def make_multipolygon_geojson(lat_lng_rings):
+    """Build a closed GeoJSON MultiPolygon from a list of [lat, lng] outer rings."""
+    polys = []
+    for ring in lat_lng_rings:
+        coords = [[float(p[1]), float(p[0])] for p in ring]
+        if coords and (coords[0][0] != coords[-1][0] or coords[0][1] != coords[-1][1]):
+            coords.append(list(coords[0]))
+        polys.append([coords])
+    return {"type": "MultiPolygon", "coordinates": polys}
+
+
+INDIA_BOUNDARY_GEOJSON = make_multipolygon_geojson([
+    # Mainland India (clockwise/counter-clockwise outer boundary from Gujarat -> North -> East -> South -> West)
+    [
+        [23.70, 68.18], [24.25, 68.85], [24.72, 70.95], [25.75, 70.20], [26.95, 69.50],
+        [27.95, 70.55], [29.40, 72.85], [31.20, 74.45], [32.75, 74.60], [34.45, 73.75],
+        [35.48, 74.35], [37.05, 74.65], [36.85, 76.25], [35.45, 77.85], [34.15, 79.10],
+        [32.65, 78.95], [31.35, 78.65], [30.70, 79.95], [29.95, 80.95], [28.85, 80.10],
+        [27.90, 81.55], [27.45, 83.40], [26.85, 85.20], [26.45, 87.95], [27.25, 88.15],
+        [27.95, 88.55], [27.40, 88.90], [26.75, 89.85], [26.90, 91.95], [27.85, 92.05],
+        [28.95, 94.65], [29.25, 96.10], [28.15, 97.35], [26.95, 96.15], [25.65, 95.15],
+        [24.30, 94.75], [22.95, 93.35], [22.00, 92.85], [23.60, 91.35], [24.45, 92.35],
+        [25.15, 92.00], [25.25, 89.85], [26.15, 89.70], [25.95, 88.10], [24.25, 88.75],
+        [21.65, 89.05], [21.55, 87.10], [20.75, 86.95], [19.80, 85.85], [18.95, 84.65],
+        [17.65, 83.30], [16.55, 82.25], [15.80, 80.85], [14.45, 80.15], [13.05, 80.28],
+        [11.75, 79.80], [10.30, 79.85], [9.25, 79.30], [8.08, 77.55], [8.50, 76.90],
+        [9.95, 76.22], [11.25, 75.75], [12.85, 74.82], [14.80, 74.10], [15.45, 73.78],
+        [17.00, 73.28], [18.95, 72.82], [20.40, 72.82], [21.65, 72.58], [21.10, 71.75],
+        [20.70, 70.95], [22.25, 68.98], [22.85, 69.35], [23.25, 68.60],
+    ],
+    # Andaman & Nicobar Islands
+    [
+        [13.65, 92.85], [13.45, 93.12], [12.20, 92.95], [11.55, 92.75], [10.55, 92.55],
+        [8.05, 93.55], [6.75, 93.85], [6.85, 93.62], [8.15, 93.30], [10.65, 92.30],
+        [11.65, 92.55], [12.85, 92.65],
+    ],
+    # Lakshadweep Islands
+    [
+        [11.75, 72.10], [11.65, 73.05], [10.05, 73.65], [8.25, 73.10], [8.35, 72.90],
+        [10.15, 72.25],
+    ],
+])
+
+
 def create_circle_geojson(lat, lng, radius_km, sides=32):
     """Generate a geodesic circular GeoJSON Polygon around (lat, lng)."""
     coords = []
@@ -178,6 +222,34 @@ STUDY_AREA_PRESETS = [
             {"name": "Marwari Subsidence & Toe Slip", "region": "Joshimath", "date": "2023-01-05", "lat": 30.5625, "lng": 79.5565, "slope": 39, "rain": 145, "severity": "Very High"},
             {"name": "Singhdhar – Gandhinagar Zone", "region": "Joshimath", "date": "2023-01-08", "lat": 30.5540, "lng": 79.5655, "slope": 35, "rain": 132, "severity": "Very High"},
             {"name": "Helang – NH-7 Cut-Slope", "region": "Chamoli", "date": "2023-07-15", "lat": 30.5215, "lng": 79.5145, "slope": 43, "rain": 168, "severity": "Very High"},
+        ],
+    },
+    {
+        "id": "india",
+        "name": "India (All-India Landslide Atlas)",
+        "shortLabel": "All India",
+        "region": "National (Himalayas, Western Ghats & NE)",
+        "center": [22.3511, 78.6677],
+        "baseElev": 540,
+        "reliefScale": 2100,
+        "geojson": INDIA_BOUNDARY_GEOJSON,
+        "hotspots": [
+            {"name": "Mundakkai – Chooralmala Runout", "region": "Wayanad, KL", "date": "2024-07-30", "lat": 11.4845, "lng": 76.1618, "slope": 41, "rain": 372, "severity": "Very High"},
+            {"name": "Makkanduru Main Escarpment", "region": "Kodagu, KA", "date": "2018-08-16", "lat": 12.4882, "lng": 75.7254, "slope": 38, "rain": 192, "severity": "Very High"},
+            {"name": "Pettimudi Debris Flow", "region": "Idukki, KL", "date": "2020-08-06", "lat": 10.1680, "lng": 77.0185, "slope": 42, "rain": 310, "severity": "Very High"},
+            {"name": "Coonoor – Burliar NH-181", "region": "Nilgiris, TN", "date": "2023-12-05", "lat": 11.3420, "lng": 76.8285, "slope": 40, "rain": 185, "severity": "Very High"},
+            {"name": "Malin Village Mudslide", "region": "Pune, MH", "date": "2014-07-30", "lat": 19.1605, "lng": 73.6860, "slope": 37, "rain": 248, "severity": "Very High"},
+            {"name": "Irshalwadi Hillslide", "region": "Raigad, MH", "date": "2023-07-19", "lat": 18.9285, "lng": 73.2350, "slope": 39, "rain": 264, "severity": "Very High"},
+            {"name": "Joshimath Subsidence Zone", "region": "Chamoli, UK", "date": "2023-01-05", "lat": 30.5560, "lng": 79.5640, "slope": 39, "rain": 145, "severity": "Very High"},
+            {"name": "Kedarnath – Gaurikund NH-107", "region": "Rudraprayag, UK", "date": "2024-07-31", "lat": 30.6510, "lng": 79.0260, "slope": 44, "rain": 215, "severity": "Very High"},
+            {"name": "Mandi – Kullu NH-3 Rockslide", "region": "Mandi, HP", "date": "2023-08-14", "lat": 31.7850, "lng": 77.0180, "slope": 41, "rain": 178, "severity": "Very High"},
+            {"name": "Kinnaur Nigulsari Cliff Failure", "region": "Kinnaur, HP", "date": "2021-08-11", "lat": 31.5640, "lng": 77.8820, "slope": 45, "rain": 122, "severity": "Very High"},
+            {"name": "Ramban – Panthyal NH-44", "region": "Ramban, J&K", "date": "2023-04-28", "lat": 33.2460, "lng": 75.1940, "slope": 42, "rain": 136, "severity": "High"},
+            {"name": "Darjeeling – Kalimpong NH-10", "region": "Darjeeling, WB", "date": "2023-10-04", "lat": 27.0410, "lng": 88.4630, "slope": 38, "rain": 240, "severity": "Very High"},
+            {"name": "Mangan – Chungthang Corridor", "region": "North Sikkim, SK", "date": "2024-06-13", "lat": 27.5120, "lng": 88.5340, "slope": 43, "rain": 255, "severity": "Very High"},
+            {"name": "Haflong – Dima Hasao Slope", "region": "Dima Hasao, AS", "date": "2022-05-15", "lat": 25.1680, "lng": 93.0160, "slope": 36, "rain": 278, "severity": "Very High"},
+            {"name": "Sonapur – NH-6 Meghalaya Cut", "region": "East Jaintia, ML", "date": "2023-06-18", "lat": 25.1120, "lng": 92.3650, "slope": 35, "rain": 320, "severity": "High"},
+            {"name": "Aizawl – Hlimen Quarry Zone", "region": "Aizawl, MZ", "date": "2024-05-28", "lat": 23.6940, "lng": 92.7190, "slope": 40, "rain": 265, "severity": "Very High"},
         ],
     },
 ]

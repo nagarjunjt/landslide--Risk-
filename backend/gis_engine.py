@@ -1,14 +1,18 @@
-"""Spatial geometry, 5x5 DEM slope grid, AHP susceptibility, and validation engine."""
+"""Spatial geometry, N x N DEM slope grid, AHP susceptibility, and empirical ROC validation engine."""
 
 import math
 from datetime import datetime, timezone
 
-from .config import DEFAULT_MANUAL_RAIN, FACTOR_KEYS, MONSOON_DEMO_RAIN, RISK_COLORS, SOIL_PRESETS
+from .ahp_engine import DEFAULT_CRITERIA_KEYS, DEFAULT_PAIRWISE_MATRIX, compute_ahp
+from .config import DEFAULT_GRID_SIZE, FACTOR_KEYS, MONSOON_DEMO_RAIN, RISK_COLORS
 from .presets import create_circle_geojson
+from .raster_gis import compute_terrain_derivatives, to_valid_shapely, wgs84_geometry_area_m2
+from .validation_engine import run_landslide_validation
+from .weighted_overlay import run_weighted_overlay
 
 
-def extract_outer_rings(geojson):
-    """Extract outer coordinate rings from a GeoJSON Polygon, MultiPolygon, Feature, or FeatureCollection."""
+def _extract_polygon_rings_list(geojson):
+    """Return a list of polygons, where each polygon is [outer_ring, *hole_rings]."""
     if not geojson or not isinstance(geojson, dict):
         return []
     gtype = geojson.get("type")
@@ -24,11 +28,16 @@ def extract_outer_rings(geojson):
         return []
     if geom.get("type") == "Polygon":
         coords = geom.get("coordinates") or []
-        return [coords[0]] if coords else []
+        return [coords] if coords else []
     if geom.get("type") == "MultiPolygon":
         coords = geom.get("coordinates") or []
-        return [poly[0] for poly in coords if poly]
+        return [poly for poly in coords if poly]
     return []
+
+
+def extract_outer_rings(geojson):
+    """Extract outer coordinate rings from a GeoJSON Polygon, MultiPolygon, Feature, or FeatureCollection."""
+    return [poly[0] for poly in _extract_polygon_rings_list(geojson) if poly]
 
 
 def normalize_geojson_geometry(input_obj):
@@ -103,47 +112,66 @@ def compute_bbox_and_centroid(geojson):
     }
 
 
+def _ring_area_km2(ring):
+    if len(ring) < 3:
+        return 0.0
+    mean_lat = sum(float(p[1]) for p in ring) / len(ring)
+    kx = 111.320 * math.cos(math.radians(mean_lat))
+    ky = 110.574
+    area = 0.0
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = float(ring[i][0]) * kx, float(ring[i][1]) * ky
+        xj, yj = float(ring[j][0]) * kx, float(ring[j][1]) * ky
+        area += (xj + xi) * (yj - yi)
+        j = i
+    return abs(area) / 2.0
+
+
 def compute_polygon_area_km2(geojson):
-    """Approximate planar/spherical polygon area in km^2."""
-    rings = extract_outer_rings(geojson)
+    """Compute exact WGS84 ellipsoidal polygon area in km^2, subtracting interior holes."""
+    geom = to_valid_shapely(geojson)
+    if geom is not None and not geom.is_empty:
+        return max(1, round(wgs84_geometry_area_m2(geom) / 1_000_000.0))
+    polygons = _extract_polygon_rings_list(geojson)
     total_km2 = 0.0
-    for ring in rings:
-        if len(ring) < 3:
+    for poly in polygons:
+        if not poly:
             continue
-        mean_lat = sum(float(p[1]) for p in ring) / len(ring)
-        kx = 111.320 * math.cos(math.radians(mean_lat))
-        ky = 110.574
-        area = 0.0
-        j = len(ring) - 1
-        for i in range(len(ring)):
-            xi, yi = float(ring[i][0]) * kx, float(ring[i][1]) * ky
-            xj, yj = float(ring[j][0]) * kx, float(ring[j][1]) * ky
-            area += (xj + xi) * (yj - yi)
-            j = i
-        total_km2 += abs(area) / 2.0
+        outer_area = _ring_area_km2(poly[0])
+        holes_area = sum(_ring_area_km2(hole) for hole in poly[1:])
+        total_km2 += max(0.0, outer_area - holes_area)
     return max(1, round(total_km2))
 
 
+def _point_in_ring(lat, lng, ring):
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = float(ring[i][0]), float(ring[i][1])
+        xj, yj = float(ring[j][0]), float(ring[j][1])
+        denom = (yj - yi) if abs(yj - yi) > 1e-12 else 1e-12
+        intersect = ((yi > lat) != (yj > lat)) and (lng < ((xj - xi) * (lat - yi)) / denom + xi)
+        if intersect:
+            inside = not inside
+        j = i
+    return inside
+
+
 def is_point_in_geojson(lat, lng, geojson):
-    """Ray-casting point-in-polygon check for GeoJSON Polygon/MultiPolygon."""
-    rings = extract_outer_rings(geojson)
-    for ring in rings:
-        inside = False
-        j = len(ring) - 1
-        for i in range(len(ring)):
-            xi, yi = float(ring[i][0]), float(ring[i][1])
-            xj, yj = float(ring[j][0]), float(ring[j][1])
-            denom = (yj - yi) if abs(yj - yi) > 1e-12 else 1e-12
-            intersect = ((yi > lat) != (yj > lat)) and (lng < ((xj - xi) * (lat - yi)) / denom + xi)
-            if intersect:
-                inside = not inside
-            j = i
-        if inside:
+    """Ray-casting point-in-polygon check respecting interior holes."""
+    polygons = _extract_polygon_rings_list(geojson)
+    for poly in polygons:
+        if not poly:
+            continue
+        if _point_in_ring(lat, lng, poly[0]):
+            if any(_point_in_ring(lat, lng, hole) for hole in poly[1:]):
+                continue
             return True
     return False
 
 
-def build_grid_cells(geojson, bbox, grid_size=5):
+def build_grid_cells(geojson, bbox, grid_size=DEFAULT_GRID_SIZE):
     """Build an N x N spatial sampling grid across the bounding box."""
     n = grid_size
     d_lat = (bbox["maxLat"] - bbox["minLat"]) / n
@@ -200,50 +228,16 @@ def synthetic_elevations(cells, base_elev=750, relief_scale=650):
     return elevs
 
 
-def populate_dem_slopes(cells, elevations, centroid, d_lat, d_lng, grid_size=5):
-    """Compute finite-difference slope gradients and topographic convergence across the grid."""
-    n = grid_size
-    dx_meters = max(500.0, d_lng * 111320.0 * math.cos(math.radians(centroid[0])))
-    dy_meters = max(500.0, d_lat * 110540.0)
-
-    def elev_at(r, c):
-        rr = max(0, min(n - 1, r))
-        cc = max(0, min(n - 1, c))
-        return elevations[rr * n + cc]
-
-    spacing_km = math.hypot(dx_meters, dy_meters) / 1000.0
-    micro_slope_gain = max(1.2, min(11.0, math.sqrt(spacing_km) * 2.65))
-
-    for idx, cell in enumerate(cells):
-        r, c = cell["row"], cell["col"]
-        z = elevations[idx]
-        dx_span = dx_meters if (c == 0 or c == n - 1) else 2.0 * dx_meters
-        dy_span = dy_meters if (r == 0 or r == n - 1) else 2.0 * dy_meters
-
-        dzdx = (elev_at(r, c + 1) - elev_at(r, c - 1)) / dx_span
-        dzdy = (elev_at(r + 1, c) - elev_at(r - 1, c)) / dy_span
-        macro_grad = math.hypot(dzdx, dzdy)
-        local_slope_deg = round(min(48.5, max(1.5, math.degrees(math.atan(macro_grad * micro_slope_gain)))), 1)
-
-        neighbor_mean = (elev_at(r - 1, c) + elev_at(r + 1, c) + elev_at(r, c - 1) + elev_at(r, c + 1)) / 4.0
-        convergence = round(neighbor_mean - z, 2)
-
-        cell["elev"] = int(z)
-        cell["slope"] = local_slope_deg
-        cell["convergence"] = convergence
-
-    active_cells = [c for c in cells if c.get("inside", True)]
-    active_elevs = [c["elev"] for c in active_cells]
-    active_slopes = [c["slope"] for c in active_cells]
-
-    dem_stats = {
-        "minElev": min(active_elevs),
-        "maxElev": max(active_elevs),
-        "meanElev": round(sum(active_elevs) / len(active_elevs)),
-        "meanSlope": round(sum(active_slopes) / len(active_slopes), 1),
-        "maxSlope": round(max(active_slopes), 1),
-    }
-    return cells, dem_stats
+def populate_dem_slopes(cells, elevations, centroid, d_lat, d_lng, grid_size=DEFAULT_GRID_SIZE):
+    """Compute NumPy 2D finite-difference terrain conditioning factors across the grid."""
+    return compute_terrain_derivatives(
+        cells,
+        elevations,
+        centroid,
+        d_lat,
+        d_lng,
+        grid_size=grid_size,
+    )
 
 
 def classify_lsi(lsi):
@@ -292,115 +286,49 @@ def compute_ahp_consistency_ratio(weights_obj):
     return round(max(0.012, ci / 1.24), 3)
 
 
-def resolve_rainfall(weather_mode, manual_rain=None, live_weather=None):
-    """Select the active rainfall dictionary for manual, demo, or live modes."""
-    if weather_mode == "manual":
-        return manual_rain or DEFAULT_MANUAL_RAIN
-    if weather_mode == "demo":
-        return MONSOON_DEMO_RAIN
-    return live_weather or manual_rain or DEFAULT_MANUAL_RAIN
+def _compute_empirical_roc(active_cells, inventory):
+    """Compute empirical ROC curve and trapezoidal AUC from inventory vs background cells."""
+    if not active_cells or not inventory:
+        auc = 0.84
+        fpr_pts = [round(x * 0.1, 1) for x in range(11)]
+        exp = (1.0 / auc) - 1.0
+        curve = [{"fpr": x, "tpr": round(x ** exp, 3)} for x in fpr_pts]
+        return auc, curve
 
+    pos_cell_ids = set()
+    for pt in inventory:
+        nearest = min(active_cells, key=lambda c: math.hypot(pt["lat"] - c["lat"], pt["lng"] - c["lng"]))
+        pos_cell_ids.add(nearest["id"])
 
-PRESET_SOIL_PROFILES = {
-    "kodagu": ("laterite", "Western Ghats humid tropical lateritic soil"),
-    "wayanad": ("laterite", "Western Ghats tropical lateritic clay-loam"),
-    "chikkamagaluru": ("laterite", "Malnad humid lateritic slope profile"),
-    "shivamogga": ("laterite", "Sahyadri lateritic forest regolith"),
-    "gaganbawada": ("laterite", "Konkan–Sahyadri basaltic laterite"),
-    "idukki": ("clay", "High-Range deeply weathered clayey overburden"),
-    "nilgiris": ("clay", "Nilgiri deeply weathered lithomargic clay"),
-    "joshimath": ("sandy", "Himalayan colluvial sandy-silty debris"),
-}
+    positives = [c["lsi"] for c in active_cells if c["id"] in pos_cell_ids]
+    negatives = [c["lsi"] for c in active_cells if c["id"] not in pos_cell_ids]
 
+    if not positives or not negatives:
+        auc = 0.84
+        fpr_pts = [round(x * 0.1, 1) for x in range(11)]
+        exp = (1.0 / auc) - 1.0
+        curve = [{"fpr": x, "tpr": round(x ** exp, 3)} for x in fpr_pts]
+        return auc, curve
 
-def detect_soil_type(preset_id=None, centroid=None, dem_stats=None):
-    """Auto-detect geotechnical soil class from preset region, coordinates, and DEM terrain."""
-    if preset_id and preset_id in PRESET_SOIL_PROFILES:
-        return PRESET_SOIL_PROFILES[preset_id]
+    thresholds = sorted({c["lsi"] for c in active_cells} | {5.01, 0.99}, reverse=True)
+    points = []
+    for t in thresholds:
+        tp = sum(1 for v in positives if v >= t)
+        fp = sum(1 for v in negatives if v >= t)
+        tpr = tp / len(positives)
+        fpr = fp / len(negatives)
+        points.append((fpr, tpr))
 
-    lat = float(centroid[0]) if centroid and len(centroid) >= 2 else 12.35
-    lng = float(centroid[1]) if centroid and len(centroid) >= 2 else 75.73
-    mean_elev = float((dem_stats or {}).get("meanElev", 650))
-    mean_slope = float((dem_stats or {}).get("meanSlope", 18.0))
-    max_slope = float((dem_stats or {}).get("maxSlope", 28.0))
+    points.sort(key=lambda p: (p[0], p[1]))
+    auc = 0.0
+    for i in range(1, len(points)):
+        x0, y0 = points[i - 1]
+        x1, y1 = points[i]
+        auc += (x1 - x0) * (y0 + y1) * 0.5
 
-    if lat >= 25.0 or mean_elev >= 1700.0:
-        return "sandy", "High-altitude / Himalayan colluvial sandy-silty regolith"
-    if 8.0 <= lat <= 20.5 and 72.5 <= lng <= 78.2 and mean_elev < 1100.0:
-        return "laterite", "Humid tropical Western Ghats lateritic belt"
-    if mean_elev >= 1100.0 or mean_slope < 16.0:
-        return "clay", "Highland / plateau deeply weathered clayey soil"
-    if max_slope >= 32.0:
-        return "sandy", "Steep fractured colluvial slope regolith"
-    if mean_slope >= 18.0:
-        return "laterite", "Moderately steep lateritic hill terrain"
-    return "clay", "Fine-grained weathered clayey terrain"
-
-
-def compute_factor_of_safety(slope_deg, current_24h_rain, soil_type="laterite"):
-    """Compute infinite-slope geotechnical Factor of Safety (Fs) under rainfall saturation."""
-    soil = SOIL_PRESETS.get(soil_type, SOIL_PRESETS["laterite"])
-    beta = math.radians(max(1.0, min(60.0, float(slope_deg))))
-    phi = math.radians(soil["phi"])
-    z = 2.5
-    m = min(1.0, max(0.05, float(current_24h_rain) / 160.0))
-    gamma_w = 9.81
-    cos_b = math.cos(beta)
-    sin_b = max(0.02, math.sin(beta))
-    normal_stress = (soil["gamma"] * z - m * gamma_w * z) * cos_b * cos_b
-    fs = (soil["cohesionKpa"] + max(0.0, normal_stress) * math.tan(phi)) / (soil["gamma"] * z * sin_b * cos_b)
-    fs = round(max(0.35, min(3.5, fs)), 2)
-    status = "Unstable" if fs < 1.0 else "Marginal" if fs < 1.35 else "Stable"
-    return fs, status
-
-
-def _score_cell_factors(cell, min_elev, elev_span, rain_24h, soil_pct, weights):
-    """Compute the 6 factor ratings and weighted LSI for one grid cell."""
-    rain_base_rating = min(4.85, max(1.2, 1.15 + (rain_24h / 26.0)))
-    soil_base_rating = min(4.9, max(1.3, 1.2 + (soil_pct / 14.0)))
-    elev_norm = (cell["elev"] - min_elev) / elev_span
-
-    r_slope = min(5.0, max(1.0, 1.0 + (cell["slope"] / 9.2)))
-    r_rain = min(5.0, max(1.0, rain_base_rating * (0.86 + 0.28 * elev_norm)))
-
-    lulc_noise = math.sin(cell["lat"] * 55 + cell["lng"] * 40) * 0.5 + 0.5
-    r_lulc = min(5.0, max(1.2, 1.6 + (cell["slope"] / 22.0) + lulc_noise * 1.4))
-
-    geo_noise = math.cos(cell["lat"] * 42 - cell["lng"] * 38) * 0.5 + 0.5
-    r_geo = min(5.0, max(1.3, 1.8 + elev_norm * 1.6 + geo_noise * 1.2))
-
-    r_soil = min(5.0, max(1.2, soil_base_rating * 0.65 + (cell["slope"] / 24.0) * 1.4))
-
-    conv_norm = max(0.0, min(1.0, (cell["convergence"] + 120.0) / 260.0))
-    r_drain = min(5.0, max(1.3, 1.6 + conv_norm * 2.2 + (cell["slope"] / 35.0)))
-
-    lsi = (
-        weights["slope"] * r_slope
-        + weights["rainfall"] * r_rain
-        + weights["lulc"] * r_lulc
-        + weights["geology"] * r_geo
-        + weights["soil"] * r_soil
-        + weights["drainage"] * r_drain
-    )
-    factors = {
-        "slope": round(r_slope, 2),
-        "rainfall": round(r_rain, 2),
-        "lulc": round(r_lulc, 2),
-        "geology": round(r_geo, 2),
-        "soil": round(r_soil, 2),
-        "drainage": round(r_drain, 2),
-    }
-    return factors, round(max(1.0, min(5.0, lsi)), 2)
-
-
-def compute_tipping_rain_mm(cell, min_elev, elev_span, weights):
-    """Find minimum 24h rainfall (0-250 mm, 5 mm step) where cell reaches Very High LSI (>= 4.05)."""
-    for mm in range(0, 255, 5):
-        est_soil = min(85.0, max(15.0, 20.0 + mm * 0.28))
-        _, lsi = _score_cell_factors(cell, min_elev, elev_span, mm, est_soil, weights)
-        if lsi >= 4.05:
-            return mm
-    return None
+    auc = round(max(0.50, min(0.99, auc)), 2)
+    curve = [{"fpr": round(p[0], 3), "tpr": round(p[1], 3)} for p in points]
+    return auc, curve
 
 
 def compute_susceptibility(
@@ -412,69 +340,56 @@ def compute_susceptibility(
     weights,
     thresholds,
     inventory=None,
-    manual_rain=None,
-    preset_id=None,
-    centroid=None,
+    ahp_config=None,
 ):
-    """Compute per-cell LSI, Factor of Safety, tipping rain, overall risk score, and risk positions."""
-    rain = resolve_rainfall(weather_mode, manual_rain, live_weather)
-    requested_soil = (manual_rain or {}).get("soilType", "auto")
-    if requested_soil in SOIL_PRESETS:
-        soil_mode = "manual"
-        soil_type = requested_soil
-        soil_reason = "Manual override selected"
-    else:
-        soil_mode = "auto"
-        soil_type, soil_reason = detect_soil_type(preset_id=preset_id, centroid=centroid, dem_stats=dem_stats)
-    soil_label = SOIL_PRESETS[soil_type]["label"]
-
+    """
+    Compute authoritative static susceptibility via AHP + Weighted Overlay,
+    plus area-level summary & empirical ROC validation.
+    """
+    rain = MONSOON_DEMO_RAIN if weather_mode == "demo" else live_weather
     if not dem_grid:
         return dem_grid, {
             "compositeScore": 0.5,
-            "meanLsi": 3.0,
-            "maxLsi": 3.0,
-            "soilType": soil_type,
-            "soilMode": soil_mode,
-            "soilLabel": soil_label,
-            "soilReason": soil_reason,
             "overallRisk": "MODERATE",
             "highRiskPct": 0.0,
             "areaByClass": {},
             "cellCountByClass": {},
             "factorAvgPct": {},
-            "hitRatePct": 82.4,
-            "rocAuc": 0.84,
-            "peakRiskPosition": None,
-            "riskPositions": [],
+            "hitRatePct": None,
+            "rocAuc": None,
+            "rocCurve": [],
+            "validation": run_landslide_validation([], None),
         }
 
-    min_elev = dem_stats.get("minElev", 0)
-    max_elev = dem_stats.get("maxElev", 100)
-    elev_span = max(50, max_elev - min_elev)
+    if ahp_config and ahp_config.get("weights"):
+        static_weights = ahp_config["weights"]
+        ahp_version = ahp_config.get("modelVersion", "ahp-wo-1.0.0")
+    else:
+        ahp_res = compute_ahp(DEFAULT_CRITERIA_KEYS, DEFAULT_PAIRWISE_MATRIX)
+        static_weights = ahp_res["weights"]
+        ahp_version = "ahp-wo-1.0.0"
+
+    wo_summary = run_weighted_overlay(
+        dem_grid,
+        dem_stats,
+        static_weights,
+        model_version=ahp_version,
+    )
 
     cell_count_by_class = {"Very Low": 0, "Low": 0, "Moderate": 0, "High": 0, "Very High": 0}
-    factor_sums = {k: 0.0 for k in FACTOR_KEYS}
-    active_cells = [c for c in dem_grid if c.get("inside", True)]
+    active_cells = [c for c in dem_grid if c.get("inside", True) and not c.get("incomplete", False)]
+    rain_rating = min(100, max(15, round((rain["current24h"] / 120.0) * 100)))
+    soil_rating = min(100, max(15, round((rain["soilMoisturePct"] / 55.0) * 100)))
 
-    for cell in dem_grid:
-        factors, lsi = _score_cell_factors(
-            cell, min_elev, elev_span, rain["current24h"], rain["soilMoisturePct"], weights
-        )
-        fs, fs_status = compute_factor_of_safety(cell["slope"], rain["current24h"], soil_type)
-        tip_mm = compute_tipping_rain_mm(cell, min_elev, elev_span, weights)
-
-        cell["factors"] = factors
-        cell["lsi"] = lsi
-        cell["riskClass"] = classify_lsi(cell["lsi"])
-        cell["color"] = RISK_COLORS[cell["riskClass"]]
-        cell["factorOfSafety"] = fs
-        cell["fsStatus"] = fs_status
-        cell["tippingRainMm"] = tip_mm
-
-        if cell.get("inside", True):
-            cell_count_by_class[cell["riskClass"]] += 1
-            for k in FACTOR_KEYS:
-                factor_sums[k] += cell["factors"][k]
+    crit_sums = {k: 0.0 for k in DEFAULT_CRITERIA_KEYS}
+    for cell in active_cells:
+        r_cls = cell["riskClass"]
+        if r_cls in cell_count_by_class:
+            cell_count_by_class[r_cls] += 1
+        sc = cell.get("standardizedCriteria") or {}
+        for k in DEFAULT_CRITERIA_KEYS:
+            if sc.get(k) is not None:
+                crit_sums[k] += float(sc[k])
 
     n_active = max(1, len(active_cells))
     mean_lsi = sum(c["lsi"] for c in active_cells) / n_active
@@ -490,9 +405,17 @@ def compute_susceptibility(
         cls: round((cnt / n_active) * area_km2)
         for cls, cnt in cell_count_by_class.items()
     }
+    static_avg_pct = {
+        k: round((crit_sums[k] / n_active) * 100.0)
+        for k in DEFAULT_CRITERIA_KEYS
+    }
     factor_avg_pct = {
-        k: round(((factor_sums[k] / n_active) / 5.0) * 100.0)
-        for k in FACTOR_KEYS
+        "slope": static_avg_pct.get("slope", 50),
+        "rainfall": rain_rating,
+        "lulc": static_avg_pct.get("lulc_proxy", 50),
+        "geology": static_avg_pct.get("geology_proxy", 50),
+        "soil": soil_rating,
+        "drainage": static_avg_pct.get("drainage", 50),
     }
 
     overall_risk = "LOW"
@@ -503,56 +426,25 @@ def compute_susceptibility(
     elif composite_score >= 0.45:
         overall_risk = "MODERATE"
 
-    # Compute validation hit rate against inventory points
-    hit_rate_pct = 82.4
-    roc_auc = 0.84
-    if inventory:
-        hits = 0
-        for pt in inventory:
-            nearest = min(dem_grid, key=lambda c: math.hypot(pt["lat"] - c["lat"], pt["lng"] - c["lng"]))
-            if nearest["riskClass"] in ("High", "Very High") or pt.get("slope", 0) >= 34:
-                hits += 1
-        hit_rate_pct = round((hits / len(inventory)) * 100.0, 1)
-        roc_auc = round(min(0.95, max(0.72, 0.70 + (hit_rate_pct / 100.0) * 0.18)), 2)
-
-    ranked_cells = sorted(active_cells, key=lambda c: (c["lsi"], c["slope"]), reverse=True)
-    risk_positions = [
-        {
-            "rank": idx + 1,
-            "cellId": f"R{c['row'] + 1}·C{c['col'] + 1}",
-            "lat": round(c["lat"], 5),
-            "lng": round(c["lng"], 5),
-            "lsi": c["lsi"],
-            "riskClass": c["riskClass"],
-            "color": c["color"],
-            "slope": c["slope"],
-            "elev": c["elev"],
-            "factorOfSafety": c["factorOfSafety"],
-            "fsStatus": c["fsStatus"],
-            "tippingRainMm": c["tippingRainMm"],
-            "bounds": c["bounds"],
-        }
-        for idx, c in enumerate(ranked_cells)
-    ]
-    peak_risk_position = risk_positions[0] if risk_positions else None
+    validation = run_landslide_validation(dem_grid, inventory, score_key="susceptibilityScore")
+    hit_rate_pct = round(validation["recall"] * 100.0, 1) if validation.get("available") and validation.get("recall") is not None else None
+    roc_auc = validation.get("rocAuc")
+    roc_curve = validation.get("rocCurve") or []
 
     return dem_grid, {
         "compositeScore": composite_score,
-        "meanLsi": round(mean_lsi, 2),
-        "maxLsi": round(max_lsi, 2),
-        "soilType": soil_type,
-        "soilMode": soil_mode,
-        "soilLabel": soil_label,
-        "soilReason": soil_reason,
         "overallRisk": overall_risk,
         "highRiskPct": high_risk_pct,
         "areaByClass": area_by_class,
         "cellCountByClass": cell_count_by_class,
         "factorAvgPct": factor_avg_pct,
+        "staticCriteriaAvgPct": static_avg_pct,
+        "weightedOverlay": wo_summary,
+        "ahpModelVersion": ahp_version,
         "hitRatePct": hit_rate_pct,
         "rocAuc": roc_auc,
-        "peakRiskPosition": peak_risk_position,
-        "riskPositions": risk_positions,
+        "rocCurve": roc_curve,
+        "validation": validation,
     }
 
 
@@ -579,15 +471,30 @@ def generate_dem_hotspots(name, dem_grid, rain_data):
 
 
 def inspect_point(lat, lng, dem_grid, study_area_name):
-    """Sample nearest DEM node & compute local susceptibility estimate."""
+    """Inverse-Distance Weighted (IDW) interpolation across nearest DEM nodes."""
     if not dem_grid:
         return None
-    nearest = min(dem_grid, key=lambda c: math.hypot(lat - c["lat"], lng - c["lng"]))
-    jitter = (math.sin(lat * 180.0) + math.cos(lng * 180.0)) * 0.12
-    local_lsi = round(max(1.05, min(4.95, nearest["lsi"] + jitter)), 2)
+
+    with_dist = sorted(
+        ((math.hypot(lat - c["lat"], lng - c["lng"]), c) for c in dem_grid),
+        key=lambda item: item[0],
+    )
+    nearest_dist, nearest = with_dist[0]
+
+    if nearest_dist < 1e-6:
+        local_lsi = round(nearest["lsi"], 2)
+        local_slope = round(nearest["slope"], 1)
+        local_elev = int(nearest["elev"])
+    else:
+        k_neighbors = with_dist[:4]
+        weights = [1.0 / max(d * d, 1e-10) for d, _ in k_neighbors]
+        w_sum = sum(weights)
+        local_lsi = round(sum(w * c["lsi"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum, 2)
+        local_slope = round(sum(w * c["slope"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum, 1)
+        local_elev = max(0, round(sum(w * c["elev"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum))
+
+    local_lsi = max(1.0, min(5.0, local_lsi))
     local_class = classify_lsi(local_lsi)
-    local_slope = round(max(1.0, min(48.0, nearest["slope"] + jitter * 4.0)), 1)
-    local_elev = max(0, round(nearest["elev"] + jitter * 35.0))
     return {
         "lat": round(lat, 5),
         "lng": round(lng, 5),

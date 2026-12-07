@@ -1,26 +1,40 @@
-"""GeoRisk full-stack REST API and static file HTTP server."""
+"""GeoRisk FastAPI REST API and React SPA static file server."""
 
-import json
-import mimetypes
-import re
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import math
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 
 from .config import (
+    DEFAULT_GRID_SIZE,
     DEFAULT_HOST,
-    DEFAULT_MANUAL_RAIN,
     DEFAULT_PORT,
     DEFAULT_THRESHOLDS,
     DEFAULT_WEIGHTS,
     FACTOR_KEYS,
-    FRONTEND_DIR,
+    FRONTEND_DIST_DIR,
+    MAX_REQUEST_BODY_BYTES,
     MONSOON_DEMO_RAIN,
-    SOIL_PRESETS,
+    get_admin_token,
+    get_refresh_interval_sec,
+    is_scheduler_enabled,
 )
+from .ahp_engine import AHPConsistencyError, DEFAULT_STATIC_CRITERIA, compute_ahp
+from .ai_service import GeminiAssistantService
+from .data_providers import ProviderRegistry
+from .data_registry import build_data_source_registry, compute_uncertainty_and_sensitivity
 from .db import GeoRiskDatabase
+from .dynamic_risk_engine import compute_dynamic_risk_for_study_area
 from .exporters import build_geojson_export, build_inventory_csv, build_json_report, slugify
-from .external_apis import fetch_copernicus_dem, fetch_live_weather, geocode_nominatim
+from .external_apis import fetch_copernicus_dem, fetch_live_weather, fetch_macrostrat_geology, geocode_nominatim
+from .migration import find_legacy_study_areas, migrate_all_legacy_study_areas
+from .raster_gis import compute_risk_zone_areas, generate_risk_zone_polygons_geojson
+from .validation_engine import run_landslide_validation
 from .gis_engine import (
     build_grid_cells,
     compute_ahp_consistency_ratio,
@@ -31,22 +45,123 @@ from .gis_engine import (
     inspect_point,
     normalize_geojson_geometry,
     populate_dem_slopes,
-    resolve_rainfall,
     synthetic_elevations,
 )
-from .presets import PRESET_BY_ID, STUDY_AREA_PRESETS, create_circle_geojson
+from .presets import INDIA_BOUNDARY_GEOJSON, PRESET_BY_ID, STUDY_AREA_PRESETS, create_circle_geojson
+from .rainfall_engine import evaluate_rainfall_thresholds
+from .scheduler import BackgroundRefreshManager, DynamicPipelineRunner
+from .schemas import (
+    AhpConfigRequest,
+    AhpMatrixRequest,
+    AnalyzeStudyAreaRequest,
+    AssistantChatRequest,
+    DynamicModelConfigRequest,
+    InventoryCreateRequest,
+    InventoryUpdateRequest,
+    ScenarioRequest,
+    WeatherModeRequest,
+)
+
+
+def _verify_admin_token(x_admin_token: Optional[str]):
+    configured = get_admin_token()
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Administrative endpoints are disabled until GEORISK_ADMIN_TOKEN is configured.",
+        )
+    if not x_admin_token or not hmac.compare_digest(x_admin_token.strip(), configured):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Token.")
+
+
+def _compute_backtest(area: dict, inventory: list[dict]) -> dict:
+    """Event-based spatial validation against inventory points; never fabricates accuracy."""
+    dem_grid = area.get("demGrid") or []
+    active_cells = [c for c in dem_grid if c.get("inside", True)]
+    if len(inventory) < 3 or len(active_cells) < 6:
+        return {
+            "sufficient": False,
+            "message": "Validation data insufficient",
+            "inventoryCount": len(inventory),
+            "activeCellCount": len(active_cells),
+        }
+
+    pos_ids = set()
+    for pt in inventory:
+        nearest = min(active_cells, key=lambda c: math.hypot(pt["lat"] - c["lat"], pt["lng"] - c["lng"]))
+        pos_ids.add(nearest["id"])
+
+    positives = [c for c in active_cells if c["id"] in pos_ids]
+    negatives = [c for c in active_cells if c["id"] not in pos_ids]
+    if len(positives) < 2 or len(negatives) < 2:
+        return {
+            "sufficient": False,
+            "message": "Validation data insufficient",
+            "inventoryCount": len(inventory),
+            "activeCellCount": len(active_cells),
+        }
+
+    # Evaluate classification at LSI >= 3.35 (High / Very High)
+    tp = sum(1 for c in positives if c["lsi"] >= 3.35)
+    fn = len(positives) - tp
+    fp = sum(1 for c in negatives if c["lsi"] >= 3.35)
+    tn = len(negatives) - fp
+
+    precision = round(tp / max(1, tp + fp), 3)
+    recall = round(tp / max(1, tp + fn), 3)
+    f1 = round((2 * precision * recall) / max(1e-9, precision + recall), 3) if (precision + recall) > 0 else 0.0
+
+    # Empirical ROC-AUC
+    thresholds = sorted({c["lsi"] for c in active_cells} | {5.01, 0.99}, reverse=True)
+    pts = []
+    for t in thresholds:
+        t_tp = sum(1 for c in positives if c["lsi"] >= t)
+        t_fp = sum(1 for c in negatives if c["lsi"] >= t)
+        pts.append((t_fp / len(negatives), t_tp / len(positives)))
+    pts.sort(key=lambda p: (p[0], p[1]))
+    auc = 0.0
+    for i in range(1, len(pts)):
+        x0, y0 = pts[i - 1]
+        x1, y1 = pts[i]
+        auc += (x1 - x0) * (y0 + y1) * 0.5
+
+    return {
+        "sufficient": True,
+        "message": "Calculated from active grid cells vs persisted inventory events",
+        "inventoryCount": len(inventory),
+        "positiveCells": len(positives),
+        "negativeCells": len(negatives),
+        "rocAuc": round(max(0.0, min(1.0, auc)), 3),
+        "precision": precision,
+        "recall": recall,
+        "f1Score": f1,
+        "confusionMatrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+        "rocCurve": [{"fpr": round(p[0], 3), "tpr": round(p[1], 3)} for p in pts],
+    }
 
 
 class GeoRiskService:
-    """Application service coordinating GIS engine, offline/external feeds, and SQLite repository."""
+    """Application service coordinating GIS engine, external feeds, dynamic pipeline, and SQLite repository."""
 
-    def __init__(self, db: GeoRiskDatabase, allow_external_network=False):
+    def __init__(
+        self,
+        db: GeoRiskDatabase,
+        allow_external_network: bool = True,
+        registry: Optional[ProviderRegistry] = None,
+    ):
         self.db = db
         self.allow_external_network = allow_external_network
+        self.registry = registry or ProviderRegistry()
+        self.pipeline = DynamicPipelineRunner(
+            db=self.db,
+            registry=self.registry,
+            allow_external_network=allow_external_network,
+        )
         self.db.ensure_seeded()
 
     def _compute_for_area(self, area, cfg):
         inventory = self.db.list_inventory(area["id"])
+        ahp_cfg = self.db.get_active_ahp_model_config()
         updated_grid, computed = compute_susceptibility(
             area["demGrid"],
             area["demStats"],
@@ -56,35 +171,24 @@ class GeoRiskService:
             cfg["weights"],
             cfg["thresholds"],
             inventory,
-            cfg.get("manualRain"),
-            preset_id=area.get("presetId"),
-            centroid=area.get("centroid"),
+            ahp_config=ahp_cfg,
         )
         area["demGrid"] = updated_grid
         return area, inventory, computed
 
-    def _recompute_active_and_log(self, cfg):
-        area = self.db.get_study_area(cfg["activeStudyAreaId"])
-        if not area:
-            raise ValueError("No active study area found.")
-        area, inventory, computed = self._compute_for_area(area, cfg)
-        self.db.record_snapshot_and_alert(
-            area["id"],
-            area["name"],
-            cfg["weatherMode"],
-            area["liveWeather"],
-            computed,
-            cfg["weights"],
-            cfg.get("manualRain"),
-        )
+    def _get_dynamic_bundle(self, area_id: str) -> dict:
+        horizons = {}
+        for h in (0, 6, 12, 24, 48):
+            snap = self.db.get_latest_dynamic_risk(area_id, horizon_hours=h)
+            if snap:
+                horizons[str(h)] = snap
+        acc = self.db.get_latest_rainfall_accumulation(area_id)
         return {
-            "config": cfg,
-            "cr": compute_ahp_consistency_ratio(cfg["weights"]),
-            "studyArea": area,
-            "inventory": inventory,
-            "computed": computed,
-            "snapshots": self.db.list_snapshots(12),
-            "alerts": self.db.list_alerts(12),
+            "current": horizons.get("0"),
+            "horizons": horizons,
+            "accumulations": acc,
+            "dataSources": self.db.list_data_source_status(),
+            "modelConfig": self.db.get_active_dynamic_model_config(),
         }
 
     def get_bootstrap_payload(self):
@@ -103,6 +207,7 @@ class GeoRiskService:
                 "name": p["name"],
                 "shortLabel": p["shortLabel"],
                 "region": p["region"],
+                "center": p["center"],
             }
             for p in STUDY_AREA_PRESETS
         ]
@@ -110,17 +215,35 @@ class GeoRiskService:
             "config": cfg,
             "cr": compute_ahp_consistency_ratio(cfg["weights"]),
             "demoRain": MONSOON_DEMO_RAIN,
-            "allowExternalNetwork": self.allow_external_network,
             "presets": presets_summary,
+            "indiaBoundary": INDIA_BOUNDARY_GEOJSON,
             "studyArea": area,
             "inventory": inventory,
             "computed": computed,
             "savedStudyAreas": self.db.list_study_areas(),
             "snapshots": self.db.list_snapshots(12),
             "alerts": self.db.list_alerts(12),
+            "alertEvents": self.db.list_alert_events(20),
+            "dynamic": self._get_dynamic_bundle(area["id"]),
+            "ahpModelConfig": self.db.get_active_ahp_model_config(),
         }
 
-    def analyze_study_area(self, payload):
+    def get_study_area_readonly(self, area_id: str):
+        area = self.db.get_study_area(area_id)
+        if not area:
+            return None
+        cfg = self.db.get_config()
+        area, inventory, computed = self._compute_for_area(area, cfg)
+        return {
+            "config": cfg,
+            "cr": compute_ahp_consistency_ratio(cfg["weights"]),
+            "studyArea": area,
+            "inventory": inventory,
+            "computed": computed,
+            "dynamic": self._get_dynamic_bundle(area["id"]),
+        }
+
+    def analyze_study_area(self, payload: dict):
         preset_id = payload.get("presetId")
         preset = PRESET_BY_ID.get(preset_id) if preset_id else None
 
@@ -152,11 +275,13 @@ class GeoRiskService:
         bbox = spatial["bbox"]
         centroid = spatial["centroid"]
         area_km2 = compute_polygon_area_km2(geom)
-        cells, sample_lats, sample_lngs, d_lat, d_lng = build_grid_cells(geom, bbox)
+        grid_size = 9 if area_km2 >= 100_000 else DEFAULT_GRID_SIZE
+        cells, sample_lats, sample_lngs, d_lat, d_lng = build_grid_cells(geom, bbox, grid_size=grid_size)
 
         if self.allow_external_network:
             elevs, dem_live = fetch_copernicus_dem(sample_lats, sample_lngs)
             live_weather, weather_live = fetch_live_weather(centroid[0], centroid[1])
+            fetch_macrostrat_geology(cells)
         else:
             elevs, dem_live = None, False
             live_weather, weather_live = (
@@ -173,30 +298,19 @@ class GeoRiskService:
         if not dem_live or not elevs:
             elevs = synthetic_elevations(cells, base_elev, relief_scale)
 
-        cells, dem_stats = populate_dem_slopes(cells, elevs, centroid, d_lat, d_lng)
+        cells, dem_stats = populate_dem_slopes(cells, elevs, centroid, d_lat, d_lng, grid_size=grid_size)
         cfg = self.db.get_config()
-        rain_for_hotspots = resolve_rainfall(cfg["weatherMode"], cfg.get("manualRain"), live_weather)
+        rain_for_hotspots = MONSOON_DEMO_RAIN if cfg["weatherMode"] == "demo" else live_weather
 
-        # Compute initial susceptibility so DEM hotspots can rank by LSI if not a preset
+        ahp_cfg = self.db.get_active_ahp_model_config()
         cells, computed = compute_susceptibility(
-            cells,
-            dem_stats,
-            area_km2,
-            live_weather,
-            cfg["weatherMode"],
-            cfg["weights"],
-            cfg["thresholds"],
-            None,
-            cfg.get("manualRain"),
-            preset_id=preset_id,
-            centroid=centroid,
+            cells, dem_stats, area_km2, live_weather, cfg["weatherMode"], cfg["weights"], cfg["thresholds"], ahp_config=ahp_cfg
         )
 
         hotspots = preset_hotspots
         if hotspots is None:
             hotspots = generate_dem_hotspots(name, cells, rain_for_hotspots)
 
-        # Persist study area & initial hotspots (if none exist yet), then compute against true DB inventory
         saved = self.db.save_study_area(
             area_id=area_id,
             name=name,
@@ -220,8 +334,12 @@ class GeoRiskService:
 
         saved, inventory, computed = self._compute_for_area(saved, cfg)
         self.db.record_snapshot_and_alert(
-            saved["id"], saved["name"], cfg["weatherMode"], saved["liveWeather"], computed, cfg["weights"], cfg.get("manualRain")
+            saved["id"], saved["name"], cfg["weatherMode"], saved["liveWeather"], computed, cfg["weights"]
         )
+
+        # Also refresh dynamic pipeline (Stage B) if external network is enabled or cached obs exist
+        self.pipeline.refresh_study_area(saved, fetch_remote=self.allow_external_network)
+
         return {
             "config": cfg,
             "cr": compute_ahp_consistency_ratio(cfg["weights"]),
@@ -231,9 +349,11 @@ class GeoRiskService:
             "savedStudyAreas": self.db.list_study_areas(),
             "snapshots": self.db.list_snapshots(12),
             "alerts": self.db.list_alerts(12),
+            "alertEvents": self.db.list_alert_events(20),
+            "dynamic": self._get_dynamic_bundle(saved["id"]),
         }
 
-    def activate_study_area(self, area_id):
+    def activate_study_area(self, area_id: str):
         area = self.db.get_study_area(area_id)
         if not area:
             return None
@@ -248,16 +368,18 @@ class GeoRiskService:
             "savedStudyAreas": self.db.list_study_areas(),
             "snapshots": self.db.list_snapshots(12),
             "alerts": self.db.list_alerts(12),
+            "alertEvents": self.db.list_alert_events(20),
+            "dynamic": self._get_dynamic_bundle(area["id"]),
+            "ahpModelConfig": self.db.get_active_ahp_model_config(),
         }
 
-    def update_ahp_config(self, payload):
+    def update_ahp_config(self, payload: dict):
         cfg = self.db.get_config()
         raw_weights = payload.get("weights") or cfg["weights"]
         cleaned_weights = {}
         for k in FACTOR_KEYS:
             cleaned_weights[k] = max(0.01, float(raw_weights.get(k, DEFAULT_WEIGHTS[k])))
         total = sum(cleaned_weights.values()) or 1.0
-        # Normalize to sum 1.00 cleanly without overshoot
         normalized = {k: round(max(0.01, cleaned_weights[k] / total), 2) for k in FACTOR_KEYS}
         diff = round(1.0 - sum(normalized.values()), 2)
         if diff != 0.0:
@@ -272,349 +394,755 @@ class GeoRiskService:
         }
 
         cfg = self.db.update_config(weights=cleaned_weights, thresholds=cleaned_thresh)
-        return self._recompute_active_and_log(cfg)
-
-    def update_manual_rainfall(self, payload):
-        """Persist user-fed rainfall & soil type, switch to manual mode, and recompute weighted risk & positions."""
-        if payload.get("current24h") in (None, ""):
-            raise ValueError("Missing required field: current24h (24h rainfall in mm).")
-        current_24h = round(max(0.0, min(1000.0, float(payload["current24h"]))), 1)
-
-        if payload.get("soilMoisturePct") not in (None, ""):
-            soil_pct = round(max(0.0, min(100.0, float(payload["soilMoisturePct"]))), 1)
-        else:
-            soil_pct = round(min(85.0, max(15.0, 20.0 + current_24h * 0.28)), 1)
-
-        curr_cfg = self.db.get_config()
-        curr_soil_type = (curr_cfg.get("manualRain") or {}).get("soilType", "auto")
-        soil_type = payload.get("soilType") or curr_soil_type
-        if soil_type != "auto" and soil_type not in SOIL_PRESETS:
-            raise ValueError(f"Unsupported soilType '{soil_type}'. Must be 'auto' or one of {list(SOIL_PRESETS)}.")
-
-        temp_c = round(float(payload.get("tempC") if payload.get("tempC") not in (None, "") else 22.0), 1)
-        raw_daily = payload.get("dailyValues")
-        if isinstance(raw_daily, list) and len(raw_daily) == 7:
-            daily_vals = [round(max(0.0, float(v)), 1) for v in raw_daily]
-        else:
-            profile = [0.50, 0.72, 0.90, 1.00, 1.08, 0.82, 0.60]
-            daily_vals = [round(current_24h * factor, 1) for factor in profile]
-
-        manual_rain = {
-            "current24h": current_24h,
-            "soilMoisturePct": soil_pct,
-            "soilType": soil_type,
-            "tempC": temp_c,
-            "dailyLabels": list(DEFAULT_MANUAL_RAIN["dailyLabels"]),
-            "dailyValues": daily_vals,
-            "source": "User Input",
+        area = self.db.get_study_area(cfg["activeStudyAreaId"])
+        if not area:
+            raise ValueError("No active study area found.")
+        area, inventory, computed = self._compute_for_area(area, cfg)
+        self.db.record_snapshot_and_alert(
+            area["id"], area["name"], cfg["weatherMode"], area["liveWeather"], computed, cfg["weights"]
+        )
+        # Recompute Stage B since Stage A susceptibility changed
+        self.pipeline.recalculate_only(area)
+        return {
+            "config": cfg,
+            "cr": compute_ahp_consistency_ratio(cfg["weights"]),
+            "studyArea": area,
+            "inventory": inventory,
+            "computed": computed,
+            "snapshots": self.db.list_snapshots(12),
+            "alerts": self.db.list_alerts(12),
+            "alertEvents": self.db.list_alert_events(20),
+            "dynamic": self._get_dynamic_bundle(area["id"]),
+            "ahpModelConfig": self.db.get_active_ahp_model_config(),
         }
-        cfg = self.db.update_config(weather_mode="manual", manual_rain=manual_rain)
-        return self._recompute_active_and_log(cfg)
 
-    def set_weather_mode(self, mode):
-        if mode not in ("manual", "demo", "live"):
-            raise ValueError("weatherMode must be 'manual', 'demo', or 'live'.")
-        if mode == "live" and not self.allow_external_network:
-            mode = "manual"
+    def set_weather_mode(self, mode: str):
+        if mode not in ("demo", "live"):
+            raise ValueError("weatherMode must be 'demo' or 'live'.")
         cfg = self.db.update_config(weather_mode=mode)
-        return self._recompute_active_and_log(cfg)
+        area = self.db.get_study_area(cfg["activeStudyAreaId"])
+        if not area:
+            raise ValueError("No active study area found.")
+        area, inventory, computed = self._compute_for_area(area, cfg)
+        self.db.record_snapshot_and_alert(
+            area["id"], area["name"], cfg["weatherMode"], area["liveWeather"], computed, cfg["weights"]
+        )
+        return {
+            "config": cfg,
+            "cr": compute_ahp_consistency_ratio(cfg["weights"]),
+            "studyArea": area,
+            "inventory": inventory,
+            "computed": computed,
+            "snapshots": self.db.list_snapshots(12),
+            "alerts": self.db.list_alerts(12),
+            "alertEvents": self.db.list_alert_events(20),
+            "dynamic": self._get_dynamic_bundle(area["id"]),
+            "ahpModelConfig": self.db.get_active_ahp_model_config(),
+        }
 
 
-def make_handler(service: GeoRiskService, frontend_dir: Path = FRONTEND_DIR):
-    """Create a BaseHTTPRequestHandler bound to the GeoRiskService instance."""
+def create_app(
+    db: Optional[GeoRiskDatabase] = None,
+    allow_external_network: bool = True,
+    frontend_dist_dir: Path = FRONTEND_DIST_DIR,
+    registry: Optional[ProviderRegistry] = None,
+    enable_scheduler: bool = False,
+    assistant_service: Optional[GeminiAssistantService] = None,
+) -> FastAPI:
+    """Build and configure the GeoRisk FastAPI application."""
+    database = db or GeoRiskDatabase()
+    service = GeoRiskService(db=database, allow_external_network=allow_external_network, registry=registry)
+    ai_assistant = assistant_service or GeminiAssistantService(db=database)
+    scheduler_mgr = (
+        BackgroundRefreshManager(database, service.pipeline, interval_sec=get_refresh_interval_sec())
+        if (enable_scheduler and is_scheduler_enabled())
+        else None
+    )
 
-    class GeoRiskHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if scheduler_mgr:
+            scheduler_mgr.start()
+        yield
+        if scheduler_mgr:
+            scheduler_mgr.stop()
 
-        def log_message(self, format, *args):
-            # Clean concise console log
-            print(f"[GeoRisk API] {self.address_string()} - {format % args}")
+    fast_app = FastAPI(
+        title="GeoRisk — Dynamic Landslide Risk & Forecasting API",
+        version="2.1.0",
+        description="Dynamic Web GIS and Early Warning platform for landslide susceptibility and hazard forecasting.",
+        lifespan=lifespan,
+    )
 
-        def _send_json(self, status_code, data):
-            body = json.dumps(data).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.end_headers()
-            self.wfile.write(body)
+    fast_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-        def _send_download(self, status_code, content, content_type, filename):
-            body = content.encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    @fast_app.middleware("http")
+    async def limit_request_body(request: Request, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > MAX_REQUEST_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"error": "Request payload exceeds 10 MB limit."})
+        return await call_next(request)
 
-        def _read_json_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0:
-                return {}
-            raw = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
+    def _resolve_area(study_area_id: Optional[str]):
+        cfg = service.db.get_config()
+        aid = study_area_id or cfg.get("activeStudyAreaId") or "kodagu"
+        area = service.db.get_study_area(aid)
+        if not area:
+            raise HTTPException(status_code=404, detail="Study area not found")
+        return area, cfg
 
-        def _serve_static(self, url_path):
-            clean = urllib.parse.unquote(url_path.split("?", 1)[0])
-            if clean == "/":
-                clean = "/index.html"
-            target = (frontend_dir / clean.lstrip("/")).resolve()
-            root = frontend_dir.resolve()
-            if not target.is_relative_to(root) or not target.is_file():
-                self._send_json(404, {"error": "Not found"})
-                return
-            mime, _ = mimetypes.guess_type(str(target))
-            if target.suffix == ".js":
-                mime = "application/javascript; charset=utf-8"
-            elif target.suffix == ".css":
-                mime = "text/css; charset=utf-8"
-            elif target.suffix == ".html":
-                mime = "text/html; charset=utf-8"
-            content = target.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", mime or "application/octet-stream")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
+    # ---------------- Core & Legacy Routes ----------------
 
-        def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+    @fast_app.get("/api/health")
+    def api_health():
+        return {"status": "ok", "database": "sqlite", "service": "GeoRisk FastAPI", "version": "2.1.0"}
 
-        def do_GET(self):
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
-            qs = urllib.parse.parse_qs(parsed.query)
+    @fast_app.get("/api/bootstrap")
+    def api_bootstrap():
+        return service.get_bootstrap_payload()
 
-            try:
-                if path == "/api/health":
-                    self._send_json(200, {"status": "ok", "database": "sqlite", "service": "GeoRisk Full-Stack"})
-                    return
+    @fast_app.get("/api/geocode")
+    def api_geocode(q: str = Query(default="")):
+        if service.allow_external_network:
+            return geocode_nominatim(q)
+        q_low = q.lower()
+        matches = [
+            {"id": p["id"], "name": p["name"], "region": p["region"]}
+            for p in STUDY_AREA_PRESETS
+            if q_low in p["name"].lower() or q_low in p["region"].lower()
+        ]
+        return {"results": [], "live": False, "fallbackPresets": matches}
 
-                if path == "/api/bootstrap":
-                    self._send_json(200, service.get_bootstrap_payload())
-                    return
+    @fast_app.get("/api/study-areas")
+    def api_list_study_areas():
+        return {"studyAreas": service.db.list_study_areas()}
 
-                if path == "/api/geocode":
-                    q = (qs.get("q") or [""])[0]
-                    if service.allow_external_network:
-                        self._send_json(200, geocode_nominatim(q))
-                    else:
-                        q_low = q.lower()
-                        matches = [
-                            {"id": p["id"], "name": p["name"], "region": p["region"]}
-                            for p in STUDY_AREA_PRESETS
-                            if q_low in p["name"].lower() or q_low in p["region"].lower()
-                        ]
-                        self._send_json(200, {"results": [], "live": False, "fallbackPresets": matches})
-                    return
+    @fast_app.get("/api/study-areas/{area_id}")
+    def api_get_study_area(area_id: str):
+        res = service.get_study_area_readonly(area_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Study area not found")
+        return res
 
-                if path == "/api/study-areas":
-                    self._send_json(200, {"studyAreas": service.db.list_study_areas()})
-                    return
+    @fast_app.post("/api/study-areas/analyze")
+    def api_analyze_study_area(body: AnalyzeStudyAreaRequest):
+        try:
+            return service.analyze_study_area(body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                m_sa = re.fullmatch(r"/api/study-areas/([^/]+)", path)
-                if m_sa:
-                    res = service.activate_study_area(urllib.parse.unquote(m_sa.group(1)))
-                    if not res:
-                        self._send_json(404, {"error": "Study area not found"})
-                        return
-                    self._send_json(200, res)
-                    return
+    @fast_app.post("/api/study-areas/{area_id}/activate")
+    def api_activate_study_area(area_id: str):
+        res = service.activate_study_area(area_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Study area not found")
+        return res
 
-                if path == "/api/inventory":
-                    cfg = service.db.get_config()
-                    area_id = (qs.get("study_area_id") or [cfg["activeStudyAreaId"]])[0]
-                    self._send_json(200, {"inventory": service.db.list_inventory(area_id)})
-                    return
+    @fast_app.delete("/api/study-areas/{area_id}")
+    def api_delete_study_area(area_id: str):
+        ok, msg = service.db.delete_study_area(area_id)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"deleted": True, "savedStudyAreas": service.db.list_study_areas()}
 
-                if path == "/api/point-inspect":
-                    lat = float((qs.get("lat") or ["0"])[0])
-                    lng = float((qs.get("lng") or ["0"])[0])
-                    cfg = service.db.get_config()
-                    area = service.db.get_study_area(cfg["activeStudyAreaId"])
-                    if not area:
-                        self._send_json(404, {"error": "No active study area"})
-                        return
-                    area, _, _ = service._compute_for_area(area, cfg)
-                    info = inspect_point(lat, lng, area["demGrid"], area["name"])
-                    if not info:
-                        self._send_json(404, {"error": "No active DEM grid"})
-                        return
-                    self._send_json(200, info)
-                    return
+    @fast_app.put("/api/config/ahp")
+    def api_update_ahp(body: AhpConfigRequest):
+        try:
+            return service.update_ahp_config(body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                if path == "/api/snapshots":
-                    self._send_json(200, {"snapshots": service.db.list_snapshots(20)})
-                    return
+    @fast_app.put("/api/config/weather-mode")
+    def api_set_weather_mode(body: WeatherModeRequest):
+        try:
+            return service.set_weather_mode(body.weatherMode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-                if path == "/api/alerts":
-                    self._send_json(200, {"alerts": service.db.list_alerts(20)})
-                    return
+    @fast_app.get("/api/inventory")
+    def api_list_inventory(study_area_id: Optional[str] = Query(default=None)):
+        cfg = service.db.get_config()
+        area_id = study_area_id or cfg["activeStudyAreaId"]
+        return {"inventory": service.db.list_inventory(area_id)}
 
-                m_exp = re.fullmatch(r"/api/export/([^/]+)/(geojson|csv|json)", path)
-                if m_exp:
-                    area_id = urllib.parse.unquote(m_exp.group(1))
-                    fmt = m_exp.group(2)
-                    area = service.db.get_study_area(area_id)
-                    if not area:
-                        self._send_json(404, {"error": "Study area not found"})
-                        return
-                    cfg = service.db.get_config()
-                    area, inventory, computed = service._compute_for_area(area, cfg)
-                    slug = slugify(area["name"])
-                    if fmt == "geojson":
-                        self._send_download(200, build_geojson_export(area, computed), "application/geo+json; charset=utf-8", f"georisk_{slug}.geojson")
-                    elif fmt == "csv":
-                        self._send_download(200, build_inventory_csv(inventory), "text/csv; charset=utf-8", f"georisk_inventory_{slug}.csv")
-                    else:
-                        self._send_download(200, build_json_report(area, cfg, computed, inventory), "application/json; charset=utf-8", f"georisk_report_{slug}.json")
-                    return
+    @fast_app.post("/api/inventory", status_code=201)
+    def api_create_inventory(body: InventoryCreateRequest):
+        cfg = service.db.get_config()
+        area_id = body.studyAreaId or cfg["activeStudyAreaId"]
+        area = service.db.get_study_area(area_id)
+        if not area:
+            raise HTTPException(status_code=404, detail="Study area not found")
+        created = service.db.add_inventory_event(area_id, body.model_dump())
+        area, inventory, computed = service._compute_for_area(area, cfg)
+        return {"item": created, "inventory": inventory, "computed": computed}
 
-                if path.startswith("/api/"):
-                    self._send_json(404, {"error": "API endpoint not found"})
-                    return
+    @fast_app.put("/api/inventory/{event_id}")
+    def api_update_inventory(event_id: int, body: InventoryUpdateRequest):
+        updated = service.db.update_inventory_event(event_id, body.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Inventory record not found")
+        cfg = service.db.get_config()
+        area = service.db.get_study_area(updated["studyAreaId"])
+        area, inventory, computed = service._compute_for_area(area, cfg)
+        return {"item": updated, "inventory": inventory, "computed": computed}
 
-                self._serve_static(path)
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(500, {"error": f"Server error: {exc}"})
+    @fast_app.delete("/api/inventory/{event_id}")
+    def api_delete_inventory(event_id: int):
+        ok = service.db.delete_inventory_event(event_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Inventory record not found")
+        cfg = service.db.get_config()
+        area = service.db.get_study_area(cfg["activeStudyAreaId"])
+        area, inventory, computed = service._compute_for_area(area, cfg)
+        return {"deleted": True, "inventory": inventory, "computed": computed}
 
-        def do_POST(self):
-            path = urllib.parse.urlparse(self.path).path
-            try:
-                body = self._read_json_body()
+    @fast_app.get("/api/point-inspect")
+    def api_point_inspect(lat: float = Query(..., ge=-90.0, le=90.0), lng: float = Query(..., ge=-180.0, le=180.0)):
+        cfg = service.db.get_config()
+        area = service.db.get_study_area(cfg["activeStudyAreaId"])
+        if not area:
+            raise HTTPException(status_code=404, detail="No active study area")
+        area, _, _ = service._compute_for_area(area, cfg)
+        info = inspect_point(lat, lng, area["demGrid"], area["name"])
+        if not info:
+            raise HTTPException(status_code=404, detail="No active DEM grid")
+        return info
 
-                if path == "/api/study-areas/analyze":
-                    res = service.analyze_study_area(body)
-                    self._send_json(200, res)
-                    return
+    @fast_app.get("/api/snapshots")
+    def api_snapshots():
+        return {"snapshots": service.db.list_snapshots(20)}
 
-                m_act = re.fullmatch(r"/api/study-areas/([^/]+)/activate", path)
-                if m_act:
-                    res = service.activate_study_area(urllib.parse.unquote(m_act.group(1)))
-                    if not res:
-                        self._send_json(404, {"error": "Study area not found"})
-                        return
-                    self._send_json(200, res)
-                    return
+    # ---------------- Dynamic Weather, Rainfall, Risk & Alert Routes ----------------
 
-                if path == "/api/inventory":
-                    cfg = service.db.get_config()
-                    area_id = body.get("studyAreaId") or cfg["activeStudyAreaId"]
-                    area = service.db.get_study_area(area_id)
-                    if not area:
-                        self._send_json(404, {"error": "Study area not found"})
-                        return
-                    for req_field in ("name", "lat", "lng", "slope", "rain"):
-                        if body.get(req_field) in (None, ""):
-                            raise ValueError(f"Missing required field: {req_field}")
-                    created = service.db.add_inventory_event(area_id, body)
-                    area, inventory, computed = service._compute_for_area(area, cfg)
-                    self._send_json(201, {"item": created, "inventory": inventory, "computed": computed})
-                    return
+    @fast_app.get("/api/weather/current")
+    def api_weather_current(study_area_id: Optional[str] = Query(default=None)):
+        area, _ = _resolve_area(study_area_id)
+        obs = service.db.list_weather_observations(area["id"], limit=1, offset=0)
+        return {
+            "studyAreaId": area["id"],
+            "available": len(obs) > 0,
+            "observation": obs[0] if obs else None,
+        }
 
-                m_ack = re.fullmatch(r"/api/alerts/(\d+)/ack", path)
-                if m_ack:
-                    ok = service.db.acknowledge_alert(int(m_ack.group(1)))
-                    if not ok:
-                        self._send_json(404, {"error": "Alert not found"})
-                        return
-                    self._send_json(200, {"alerts": service.db.list_alerts(12)})
-                    return
+    @fast_app.get("/api/weather/forecast")
+    def api_weather_forecast(
+        study_area_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=72, ge=1, le=240),
+        offset: int = Query(default=0, ge=0),
+    ):
+        area, _ = _resolve_area(study_area_id)
+        all_fc = service.db.get_latest_forecasts(area["id"])
+        sliced = all_fc[offset:offset + limit]
+        return {
+            "studyAreaId": area["id"],
+            "total": len(all_fc),
+            "limit": limit,
+            "offset": offset,
+            "forecasts": sliced,
+        }
 
-                self._send_json(404, {"error": "API endpoint not found"})
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(500, {"error": f"Server error: {exc}"})
+    @fast_app.get("/api/weather/history")
+    def api_weather_history(
+        study_area_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=168, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ):
+        area, _ = _resolve_area(study_area_id)
+        obs = service.db.list_weather_observations(area["id"], limit=limit, offset=offset)
+        return {
+            "studyAreaId": area["id"],
+            "limit": limit,
+            "offset": offset,
+            "observations": obs,
+        }
 
-        def do_PUT(self):
-            path = urllib.parse.urlparse(self.path).path
-            try:
-                body = self._read_json_body()
+    @fast_app.get("/api/rainfall/accumulations")
+    def api_rainfall_accumulations(study_area_id: Optional[str] = Query(default=None)):
+        area, _ = _resolve_area(study_area_id)
+        acc = service.db.get_latest_rainfall_accumulation(area["id"])
+        return {
+            "studyAreaId": area["id"],
+            "available": acc is not None,
+            "accumulations": acc,
+        }
 
-                if path == "/api/config/ahp":
-                    res = service.update_ahp_config(body)
-                    self._send_json(200, res)
-                    return
+    @fast_app.get("/api/rainfall/thresholds")
+    def api_rainfall_thresholds(study_area_id: Optional[str] = Query(default=None)):
+        area, _ = _resolve_area(study_area_id)
+        acc = service.db.get_latest_rainfall_accumulation(area["id"])
+        return {
+            "studyAreaId": area["id"],
+            "evaluation": evaluate_rainfall_thresholds(acc, region_name=area["name"]),
+        }
 
-                if path == "/api/config/rainfall":
-                    res = service.update_manual_rainfall(body)
-                    self._send_json(200, res)
-                    return
+    @fast_app.get("/api/risk/current")
+    def api_risk_current(study_area_id: Optional[str] = Query(default=None)):
+        area, _ = _resolve_area(study_area_id)
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=0)
+        return {
+            "studyAreaId": area["id"],
+            "available": snap is not None,
+            "snapshot": snap,
+            "modelConfig": service.db.get_active_dynamic_model_config(),
+        }
 
-                if path == "/api/config/weather-mode":
-                    res = service.set_weather_mode(body.get("weatherMode"))
-                    self._send_json(200, res)
-                    return
+    @fast_app.get("/api/risk/forecast")
+    def api_risk_forecast(
+        study_area_id: Optional[str] = Query(default=None),
+        horizon: Optional[int] = Query(default=None, ge=1, le=72),
+    ):
+        area, _ = _resolve_area(study_area_id)
+        if horizon is not None:
+            snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon)
+            return {
+                "studyAreaId": area["id"],
+                "horizonHours": horizon,
+                "available": snap is not None,
+                "snapshot": snap,
+            }
+        horizons = {}
+        for h in (6, 12, 24, 48):
+            s = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=h)
+            if s:
+                horizons[str(h)] = s
+        return {"studyAreaId": area["id"], "horizons": horizons}
 
-                m_inv = re.fullmatch(r"/api/inventory/(\d+)", path)
-                if m_inv:
-                    updated = service.db.update_inventory_event(int(m_inv.group(1)), body)
-                    if not updated:
-                        self._send_json(404, {"error": "Inventory record not found"})
-                        return
-                    cfg = service.db.get_config()
-                    area = service.db.get_study_area(updated["studyAreaId"])
-                    area, inventory, computed = service._compute_for_area(area, cfg)
-                    self._send_json(200, {"item": updated, "inventory": inventory, "computed": computed})
-                    return
+    @fast_app.get("/api/risk/timeline")
+    def api_risk_timeline(
+        study_area_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ):
+        area, _ = _resolve_area(study_area_id)
+        items = service.db.list_dynamic_risk_timeline(area["id"], limit=limit, offset=offset)
+        return {"studyAreaId": area["id"], "limit": limit, "offset": offset, "timeline": items}
 
-                self._send_json(404, {"error": "API endpoint not found"})
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(500, {"error": f"Server error: {exc}"})
+    @fast_app.get("/api/risk/regions")
+    def api_risk_regions():
+        return {"regions": service.db.list_latest_dynamic_regions()}
 
-        def do_DELETE(self):
-            path = urllib.parse.urlparse(self.path).path
-            try:
-                m_inv = re.fullmatch(r"/api/inventory/(\d+)", path)
-                if m_inv:
-                    ok = service.db.delete_inventory_event(int(m_inv.group(1)))
-                    if not ok:
-                        self._send_json(404, {"error": "Inventory record not found"})
-                        return
-                    cfg = service.db.get_config()
-                    area = service.db.get_study_area(cfg["activeStudyAreaId"])
-                    area, inventory, computed = service._compute_for_area(area, cfg)
-                    self._send_json(200, {"deleted": True, "inventory": inventory, "computed": computed})
-                    return
+    @fast_app.post("/api/risk/refresh")
+    def api_risk_refresh(study_area_id: Optional[str] = Query(default=None)):
+        area, _ = _resolve_area(study_area_id)
+        summary = service.pipeline.refresh_study_area(area, fetch_remote=service.allow_external_network)
+        return {
+            "refreshed": True,
+            "summary": summary,
+            "dynamic": service._get_dynamic_bundle(area["id"]),
+            "alertEvents": service.db.list_alert_events(20),
+        }
 
-                m_sa = re.fullmatch(r"/api/study-areas/([^/]+)", path)
-                if m_sa:
-                    ok, msg = service.db.delete_study_area(urllib.parse.unquote(m_sa.group(1)))
-                    if not ok:
-                        self._send_json(400, {"error": msg})
-                        return
-                    self._send_json(200, {"deleted": True, "savedStudyAreas": service.db.list_study_areas()})
-                    return
+    @fast_app.get("/api/alerts")
+    def api_alerts(
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        state: Optional[str] = Query(default=None),
+    ):
+        return {
+            "alerts": service.db.list_alerts(limit),
+            "alertEvents": service.db.list_alert_events(limit=limit, offset=offset, state_filter=state),
+        }
 
-                self._send_json(404, {"error": "API endpoint not found"})
-            except Exception as exc:
-                self._send_json(500, {"error": f"Server error: {exc}"})
+    @fast_app.get("/api/alerts/{alert_id}")
+    def api_alert_detail(alert_id: int):
+        ev = service.db.get_alert_event(alert_id)
+        if not ev:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return {"alert": ev}
 
-    return GeoRiskHandler
+    @fast_app.post("/api/alerts/{alert_id}/ack")
+    def api_ack_alert(alert_id: int):
+        ok = service.db.acknowledge_alert(alert_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return {
+            "alerts": service.db.list_alerts(12),
+            "alertEvents": service.db.list_alert_events(20),
+        }
+
+    @fast_app.get("/api/data-sources/status")
+    def api_data_sources_status():
+        return {
+            "registeredProviders": service.registry.list_names(),
+            "sources": service.db.list_data_source_status(),
+        }
+
+    @fast_app.get("/api/backtest")
+    def api_backtest(study_area_id: Optional[str] = Query(default=None)):
+        area, cfg = _resolve_area(study_area_id)
+        area, inventory, _ = service._compute_for_area(area, cfg)
+        return _compute_backtest(area, inventory)
+
+    # ---------------- Hypothetical Scenario & Gemini AI Assistant ----------------
+
+    @fast_app.post("/api/risk/scenario")
+    def api_risk_scenario(body: ScenarioRequest):
+        area, _ = _resolve_area(body.studyAreaId)
+        cfg = service.db.get_config()
+        area, _, _ = service._compute_for_area(area, cfg)
+        observations = service.db.list_weather_observations(area["id"], limit=360 * 9)
+        if not observations:
+            raise HTTPException(
+                status_code=400,
+                detail="No baseline weather observations available for scenario analysis; refresh live weather first.",
+            )
+        forecasts = service.db.get_latest_forecasts(area["id"])
+        model_cfg = service.db.get_active_dynamic_model_config()
+
+        baseline_snaps = compute_dynamic_risk_for_study_area(
+            study_area=area,
+            observations=observations,
+            forecasts=forecasts,
+            model_config=model_cfg,
+        )
+        baseline = next((s for s in baseline_snaps if s["horizon_hours"] == body.horizonHours), None)
+        if not baseline:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Baseline snapshot for horizon +{body.horizonHours}h is unavailable.",
+            )
+
+        # Apply hypothetical delta strictly in-memory over selected windowHours & profile (never persisted to SQLite)
+        win_hours = int(body.windowHours)
+        base_hourly_delta = body.rainfallDeltaMm / float(win_hours)
+        profile = body.intensityProfile
+        target_sid = body.sampleId.strip() if body.sampleId and body.sampleId.strip() not in ("", "all") else None
+
+        def _profile_multiplier(idx: int, total: int) -> float:
+            if total <= 1 or profile == "uniform":
+                return 1.0
+            frac = idx / max(1, total - 1)
+            if profile == "front_loaded":
+                return 1.5 - frac  # 1.5x early -> 0.5x late (mean = 1.0)
+            # peak_burst: 2.0x in final quarter, 0.67x earlier (mean ~ 1.0)
+            return 2.0 if frac >= 0.75 else (2.0 / 3.0)
+
+        hyp_obs = []
+        n_obs = len(observations)
+        for idx, o in enumerate(observations):
+            copy_o = dict(o)
+            sid = copy_o.get("sample_id") or "centroid"
+            if target_sid is None or sid == target_sid:
+                if copy_o.get("rainfall_mm") is not None:
+                    mult = _profile_multiplier(idx, n_obs)
+                    copy_o["rainfall_mm"] = round(max(0.0, float(copy_o["rainfall_mm"]) + base_hourly_delta * mult), 3)
+                if copy_o.get("soil_moisture_pct") is not None:
+                    copy_o["soil_moisture_pct"] = round(
+                        max(5.0, min(80.0, float(copy_o["soil_moisture_pct"]) + body.soilMoistureDeltaPct)), 2
+                    )
+            hyp_obs.append(copy_o)
+
+        hyp_fc = []
+        n_fc = len(forecasts)
+        for idx, fc in enumerate(forecasts):
+            copy_fc = dict(fc)
+            sid = copy_fc.get("sample_id") or "centroid"
+            if target_sid is None or sid == target_sid:
+                if copy_fc.get("precip_mm") is not None:
+                    mult = _profile_multiplier(idx, n_fc)
+                    copy_fc["precip_mm"] = round(max(0.0, float(copy_fc["precip_mm"]) + base_hourly_delta * mult), 3)
+                if copy_fc.get("soil_moisture_pct") is not None:
+                    copy_fc["soil_moisture_pct"] = round(
+                        max(5.0, min(80.0, float(copy_fc["soil_moisture_pct"]) + body.soilMoistureDeltaPct)), 2
+                    )
+            hyp_fc.append(copy_fc)
+
+        scen_snaps = compute_dynamic_risk_for_study_area(
+            study_area=area,
+            observations=hyp_obs,
+            forecasts=hyp_fc,
+            model_config=model_cfg,
+        )
+        scenario = next((s for s in scen_snaps if s["horizon_hours"] == body.horizonHours), None)
+        if not scenario:
+            raise HTTPException(status_code=500, detail="Could not compute scenario snapshot.")
+
+        note_text = (
+            "Uniform rainfall sensitivity analysis — hypothetical, not a forecast."
+            if profile == "uniform"
+            else f"Hypothetical sensitivity analysis ({profile} profile over {win_hours}h) — not a forecast."
+        )
+
+        return {
+            "hypothetical": True,
+            "analysisType": f"{profile}_sensitivity_analysis",
+            "windowHours": win_hours,
+            "intensityProfile": profile,
+            "sampleId": target_sid or "all",
+            "label": body.label or f"Sensitivity ({body.rainfallDeltaMm:+.0f} mm/{win_hours}h, {body.soilMoistureDeltaPct:+.0f}% soil)",
+            "note": note_text,
+            "studyAreaId": area["id"],
+            "horizonHours": body.horizonHours,
+            "baseline": {
+                "hazardScore": baseline["hazard_score"],
+                "triggerScore": baseline["trigger_score"],
+                "riskClass": baseline["risk_class"],
+                "rain24hMm": baseline["factors"].get("rain24hMm"),
+                "soilMoisturePct": baseline["factors"].get("soilMoisturePct"),
+                "cells": baseline["cells"],
+            },
+            "scenario": {
+                "hazardScore": scenario["hazard_score"],
+                "triggerScore": scenario["trigger_score"],
+                "riskClass": scenario["risk_class"],
+                "rain24hMm": scenario["factors"].get("rain24hMm"),
+                "soilMoisturePct": scenario["factors"].get("soilMoisturePct"),
+                "cells": scenario["cells"],
+            },
+            "hazardDelta": round(scenario["hazard_score"] - baseline["hazard_score"], 4),
+        }
+
+    @fast_app.post("/api/assistant/chat")
+    def api_assistant_chat(body: AssistantChatRequest):
+        try:
+            return ai_assistant.chat(
+                message=body.message,
+                study_area_id=body.studyAreaId,
+                horizon_hours=body.horizonHours,
+                selected_cell_id=body.selectedCellId,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ConnectionError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    # ---------------- Protected Administrative Routes ----------------
+
+    @fast_app.get("/api/admin/risk-model/config")
+    def api_admin_get_model_config(x_admin_token: Optional[str] = Header(default=None)):
+        _verify_admin_token(x_admin_token)
+        return {"config": service.db.get_active_dynamic_model_config()}
+
+    @fast_app.post("/api/admin/risk-model/config")
+    def api_admin_save_model_config(
+        body: DynamicModelConfigRequest,
+        x_admin_token: Optional[str] = Header(default=None),
+    ):
+        _verify_admin_token(x_admin_token)
+        saved_cfg = service.db.save_dynamic_model_config(body.model_dump())
+        cfg = service.db.get_config()
+        area = service.db.get_study_area(cfg.get("activeStudyAreaId") or "kodagu")
+        recalc = service.pipeline.recalculate_only(area) if area else None
+        return {"config": saved_cfg, "recalculated": recalc}
+
+    @fast_app.post("/api/admin/risk-model/recalculate")
+    def api_admin_recalculate(
+        study_area_id: Optional[str] = Query(default=None),
+        x_admin_token: Optional[str] = Header(default=None),
+    ):
+        _verify_admin_token(x_admin_token)
+        area, _ = _resolve_area(study_area_id)
+        summary = service.pipeline.recalculate_only(area)
+        return {"recalculated": True, "summary": summary}
+
+    # ---------------- Authoritative AHP & Weighted Overlay Routes ----------------
+
+    @fast_app.get("/api/ahp/config")
+    def api_get_ahp_config():
+        return {"ahpConfig": service.db.get_active_ahp_model_config()}
+
+    @fast_app.get("/api/ahp/weighted-overlay")
+    def api_get_weighted_overlay(study_area_id: Optional[str] = Query(default=None)):
+        area, cfg = _resolve_area(study_area_id)
+        area, _, computed = service._compute_for_area(area, cfg)
+        ahp_cfg = service.db.get_active_ahp_model_config()
+        return {
+            "studyAreaId": area["id"],
+            "ahpConfig": ahp_cfg,
+            "weightedOverlay": computed.get("weightedOverlay"),
+            "cells": [
+                {
+                    "id": c["id"],
+                    "row": c["row"],
+                    "col": c["col"],
+                    "lat": c["lat"],
+                    "lng": c["lng"],
+                    "susceptibilityScore": c.get("susceptibilityScore"),
+                    "lsi": c.get("lsi"),
+                    "riskClass": c.get("riskClass"),
+                    "incomplete": c.get("incomplete", False),
+                    "standardizedCriteria": c.get("standardizedCriteria"),
+                }
+                for c in area["demGrid"]
+                if c.get("inside", True)
+            ],
+        }
+
+    @fast_app.post("/api/ahp/validate")
+    def api_validate_ahp_matrix(body: AhpMatrixRequest):
+        try:
+            res = compute_ahp(
+                body.criteria,
+                body.matrix,
+                cr_threshold=body.crThreshold,
+                allow_inconsistent_override=True,
+            )
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @fast_app.post("/api/admin/ahp/config")
+    def api_admin_save_ahp_matrix(
+        body: AhpMatrixRequest,
+        x_admin_token: Optional[str] = Header(default=None),
+    ):
+        _verify_admin_token(x_admin_token)
+        try:
+            res = compute_ahp(
+                body.criteria,
+                body.matrix,
+                cr_threshold=body.crThreshold,
+                allow_inconsistent_override=body.allowInconsistentOverride,
+            )
+        except AHPConsistencyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        crit_meta_by_key = {c["key"]: c for c in DEFAULT_STATIC_CRITERIA}
+        criteria_defs = [
+            crit_meta_by_key.get(k, {"key": k, "label": k, "source": "Custom criterion", "is_proxy": False})
+            for k in res["criteria"]
+        ]
+        saved = service.db.save_ahp_model_config({
+            "modelVersion": body.modelVersion,
+            "criteria": criteria_defs,
+            "pairwiseMatrix": res["matrix"],
+            "weights": res["weights"],
+            "ci": res["ci"],
+            "cr": res["cr"],
+            "crThreshold": res["crThreshold"],
+            "isConsistent": res["isConsistent"],
+            "overrideUsed": res["overrideUsed"],
+        })
+
+        cfg = service.db.get_config()
+        area = service.db.get_study_area(cfg.get("activeStudyAreaId") or "kodagu")
+        if area:
+            area, _, _ = service._compute_for_area(area, cfg)
+            service.db.update_study_area_dem_grid(area["id"], area["demGrid"])
+            service.pipeline.recalculate_only(area)
+
+        return {"ahpConfig": saved}
+
+    @fast_app.post("/api/admin/study-areas/migrate-legacy")
+    def api_admin_migrate_legacy(x_admin_token: Optional[str] = Header(default=None)):
+        _verify_admin_token(x_admin_token)
+        pending = find_legacy_study_areas(service.db)
+        report = migrate_all_legacy_study_areas(
+            service.db,
+            allow_external_network=service.allow_external_network,
+            pipeline=service.pipeline,
+        )
+        return {"pendingBefore": pending, **report}
+
+    @fast_app.get("/api/study-areas/{area_id}/accuracy-report")
+    def api_study_area_accuracy_report(
+        area_id: str,
+        horizon_hours: int = Query(default=0, ge=0, le=48),
+    ):
+        area, cfg = _resolve_area(area_id)
+        area, inv, computed = service._compute_for_area(area, cfg)
+        ahp_cfg = service.db.get_active_ahp_model_config()
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours)
+        validation = computed.get("validation") or run_landslide_validation(area.get("demGrid") or [], inv)
+        static_areas = compute_risk_zone_areas(area, None, mode="static")
+        dynamic_areas = compute_risk_zone_areas(area, snap, mode="dynamic") if snap else None
+        uncertainty = compute_uncertainty_and_sensitivity(area, ahp_cfg, validation, snap)
+        registry = build_data_source_registry(area, snap, inv)
+        return {
+            "studyAreaId": area["id"],
+            "studyAreaName": area["name"],
+            "horizonHours": horizon_hours,
+            "modelVersion": ahp_cfg.get("modelVersion"),
+            "calibrated": False,
+            "staticSusceptibilityAreas": static_areas,
+            "dynamicHazardAreas": dynamic_areas,
+            "validation": validation,
+            "uncertainty": uncertainty,
+            "dataRegistry": registry,
+        }
+
+    @fast_app.get("/api/study-areas/{area_id}/risk-zones.geojson")
+    def api_study_area_risk_zones_geojson(
+        area_id: str,
+        mode: str = Query(default="dynamic"),
+        horizon_hours: int = Query(default=0, ge=0, le=48),
+    ):
+        area, cfg = _resolve_area(area_id)
+        area, _, _ = service._compute_for_area(area, cfg)
+        m = "static" if mode == "static" else "dynamic"
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours) if m == "dynamic" else None
+        return generate_risk_zone_polygons_geojson(area, snap, mode=m)
+
+    # ---------------- Exports & SPA Static Serving ----------------
+
+    @fast_app.get("/api/export/{area_id}/{fmt}")
+    def api_export(area_id: str, fmt: str):
+        if fmt not in ("geojson", "csv", "json"):
+            raise HTTPException(status_code=400, detail="Unsupported export format")
+        area = service.db.get_study_area(area_id)
+        if not area:
+            raise HTTPException(status_code=404, detail="Study area not found")
+        cfg = service.db.get_config()
+        area, inventory, computed = service._compute_for_area(area, cfg)
+        slug = slugify(area["name"])
+        if fmt == "geojson":
+            return Response(
+                content=build_geojson_export(area, computed),
+                media_type="application/geo+json; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="georisk_{slug}.geojson"'},
+            )
+        if fmt == "csv":
+            return Response(
+                content=build_inventory_csv(inventory),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="georisk_inventory_{slug}.csv"'},
+            )
+        return Response(
+            content=build_json_report(area, cfg, computed, inventory),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="georisk_report_{slug}.json"'},
+        )
+
+    @fast_app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        dist_root = frontend_dist_dir.resolve()
+        if not dist_root.is_dir():
+            return JSONResponse(
+                status_code=503,
+                content={"error": "React frontend build not found. Run 'npm run build' inside frontend/."},
+            )
+        clean = full_path.lstrip("/")
+        if clean:
+            candidate = (dist_root / clean).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+        index_file = dist_root / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        raise HTTPException(status_code=404, detail="Not found")
+
+    return fast_app
 
 
-def run_server(host=DEFAULT_HOST, port=DEFAULT_PORT, allow_external_network=False):
-    db = GeoRiskDatabase()
-    service = GeoRiskService(db=db, allow_external_network=allow_external_network)
-    server = ThreadingHTTPServer((host, port), make_handler(service))
-    mode_tag = "Online Feeds" if allow_external_network else "Offline / User-Fed Rainfall"
-    print(f"GeoRisk Full-Stack Server ({mode_tag}) listening at http://{host}:{port}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down GeoRisk server...")
-    finally:
-        server.server_close()
+app = create_app(enable_scheduler=True)
+
+
+def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+    import uvicorn
+
+    print(f"GeoRisk FastAPI Server listening at http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port, log_level="info")

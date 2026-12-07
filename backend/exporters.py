@@ -6,7 +6,8 @@ import json
 import re
 from datetime import datetime, timezone
 
-from .gis_engine import compute_ahp_consistency_ratio, resolve_rainfall
+from .config import MONSOON_DEMO_RAIN
+from .gis_engine import compute_ahp_consistency_ratio
 
 
 def slugify(value):
@@ -64,7 +65,7 @@ def build_inventory_csv(inventory):
 
 
 def build_json_report(study_area, config, computed, inventory):
-    rain = resolve_rainfall(config["weatherMode"], config.get("manualRain"), study_area["liveWeather"])
+    rain = MONSOON_DEMO_RAIN if config["weatherMode"] == "demo" else study_area["liveWeather"]
     payload = {
         "application": "GeoRisk — Landslide Intelligence (Full-Stack)",
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),

@@ -1,0 +1,89 @@
+@import "tailwindcss";
+@import "@fontsource/inter/400.css";
+@import "@fontsource/inter/500.css";
+@import "@fontsource/inter/600.css";
+@import "@fontsource/inter/700.css";
+@import "@fontsource/inter/800.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/600.css";
+@import "@fontsource/jetbrains-mono/700.css";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-forest-950: #0b1715;
+  --color-forest-900: #0f1f1c;
+  --color-forest-800: #132622;
+  --color-forest-700: #1a3530;
+  --color-forest-600: #21453e;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #f4f7f6;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: #99f6e4;
+    color: #0f1f1c;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.65);
+}
+
+.leaflet-container {
+  font-family: var(--font-sans);
+  z-index: 10;
+}
+.leaflet-popup-content-wrapper {
+  border-radius: 14px;
+  box-shadow: 0 14px 32px -8px rgba(15, 23, 42, 0.25);
+  padding: 2px;
+}
+.leaflet-popup-content {
+  margin: 12px 14px;
+}
+.drawing-cursor {
+  cursor: crosshair !important;
+}
+
+.gauge-progress {
+  transition: stroke-dashoffset 0.7s cubic-bezier(0.4, 0, 0.2, 1), stroke 0.35s ease;
+}
+
+input[type="range"] {
+  accent-color: #0d9488;
+}
+
+@media print {
+  #sidebar,
+  #topHeader,
+  #warningBanner,
+  #mobileOverlay,
+  .no-print {
+    display: none !important;
+  }
+  #mainWrapper {
+    margin-left: 0 !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}
