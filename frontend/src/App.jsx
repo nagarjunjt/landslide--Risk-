@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SpinnerGap } from '@phosphor-icons/react';
-import { api } from './api';
+import { api, isStaticMode } from './api';
 import { DEFAULT_THRESHOLDS, DEFAULT_WEIGHTS, createCirclePolygon } from './constants';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
@@ -139,8 +139,8 @@ export default function App() {
         const boot = await api.bootstrap();
         if (!active) return;
         applyServerPayload(boot);
-        setBackendStatus('FastAPI Ready');
-        if (boot.studyArea && !boot.studyArea.demLive) {
+        setBackendStatus(isStaticMode() ? 'Static (GitHub)' : 'FastAPI Ready');
+        if (!isStaticMode() && boot.studyArea && !boot.studyArea.demLive) {
           await runBackendAnalysis(
             {
               id: boot.studyArea.id,
@@ -560,6 +560,7 @@ export default function App() {
           <ReportsView
             visible={activeView === 'reports'}
             studyArea={studyArea}
+            inventory={inventory}
             computed={computed}
             rainData={activeRainData}
             weights={weights}

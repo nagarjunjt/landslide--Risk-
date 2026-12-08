@@ -1,9 +1,12 @@
 import { DownloadSimple, Printer } from '@phosphor-icons/react';
+import { isStaticMode } from '../api';
 import { FACTOR_META, RISK_COLORS } from '../constants';
+import { buildStaticExport } from '../staticFallback';
 
 export default function ReportsView({
   visible,
   studyArea,
+  inventory = [],
   computed,
   rainData,
   weights,
@@ -19,7 +22,20 @@ export default function ReportsView({
 
   const triggerDownload = (fmt, label) => {
     if (!studyArea) return;
-    window.location.href = `/api/export/${encodeURIComponent(studyArea.id)}/${fmt}`;
+    if (isStaticMode()) {
+      const file = buildStaticExport(fmt, studyArea, computed, rainData, weights, inventory);
+      const blob = new Blob([file.content], { type: file.mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } else {
+      window.location.href = `/api/export/${encodeURIComponent(studyArea.id)}/${fmt}`;
+    }
     onNotify(`Downloading ${label}...`, 'success');
   };
 
