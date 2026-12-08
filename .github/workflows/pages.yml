@@ -36,7 +36,13 @@ jobs:
         working-directory: frontend
         env:
           VITE_BASE_PATH: /landslide--Risk-/
-        run: npm run build && cp dist/index.html dist/404.html
+        run: |
+          npm run build
+          if [ -d dist/landslide--Risk-/cesium ] && [ ! -d dist/cesium ]; then
+            mv dist/landslide--Risk-/cesium dist/cesium
+            rm -rf dist/landslide--Risk-
+          fi
+          cp dist/index.html dist/404.html
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
