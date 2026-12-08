@@ -82,4 +82,11 @@ export const api = {
     request(`/api/study-areas/${encodeURIComponent(studyAreaId)}/accuracy-report?horizon_hours=${horizonHours}`),
   getRiskZonesGeoJson: (studyAreaId, mode = 'dynamic', horizonHours = 0) =>
     request(`/api/study-areas/${encodeURIComponent(studyAreaId)}/risk-zones.geojson?mode=${encodeURIComponent(mode)}&horizon_hours=${horizonHours}`),
+  getExposure: (studyAreaId, mode = 'dynamic', horizonHours = 0, refresh = false) =>
+    request(`/api/study-areas/${encodeURIComponent(studyAreaId)}/exposure?mode=${encodeURIComponent(mode)}&horizon_hours=${horizonHours}&refresh=${refresh ? 'true' : 'false'}`),
+  uploadExposureGeoJson: (studyAreaId, geojson) =>
+    request(`/api/study-areas/${encodeURIComponent(studyAreaId)}/exposure/upload`, {
+      method: 'POST',
+      body: JSON.stringify(geojson),
+    }),
 };

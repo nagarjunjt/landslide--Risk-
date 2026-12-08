@@ -228,6 +228,53 @@ class AccuracyUpgradeTests(unittest.TestCase):
         self.assertTrue(areas["reconciled"])
         self.assertGreater(areas["unclassifiedAreaKm2"], 0.0)
 
+    def test_exposure_geojson_upload_intersection_and_gemini_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "exp_test.db"
+            db = GeoRiskDatabase(db_path=db_path)
+            app = create_app(db=db, allow_external_network=False)
+            client = TestClient(app)
+
+            # Without Overpass or uploaded GeoJSON, exposure must be unavailable (no fabrication)
+            r0 = client.get("/api/study-areas/kodagu/exposure?mode=static")
+            self.assertEqual(r0.status_code, 200)
+            self.assertFalse(r0.json()["available"])
+
+            # Upload real infrastructure GeoJSON inside Kodagu bbox (~12.2..12.6, 75.5..75.9)
+            fc = {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"name": "NH-275", "highway": "primary"},
+                        "geometry": {"type": "LineString", "coordinates": [[75.60, 12.35], [75.80, 12.45]]},
+                    },
+                    {
+                        "type": "Feature",
+                        "properties": {"name": "Madikeri Town", "place": "town"},
+                        "geometry": {"type": "Point", "coordinates": [75.74, 12.42]},
+                    },
+                    {
+                        "type": "Feature",
+                        "properties": {"name": "District Hospital", "amenity": "hospital"},
+                        "geometry": {"type": "Point", "coordinates": [75.73, 12.41]},
+                    },
+                ],
+            }
+            r_up = client.post("/api/study-areas/kodagu/exposure/upload", json=fc)
+            self.assertEqual(r_up.status_code, 200)
+            up = r_up.json()
+            self.assertTrue(up["available"])
+            self.assertGreater(up["totalRoadKm"], 15.0)
+            self.assertEqual(up["totalSettlements"], 1)
+            self.assertEqual(up["totalFacilities"], 1)
+
+            ai = GeminiAssistantService(db)
+            actions = []
+            exp_tool = ai.execute_tool("get_exposure_summary", {"study_area_id": "kodagu", "mode": "static"}, actions)
+            self.assertTrue(exp_tool["available"])
+            self.assertGreater(exp_tool["totalRoadKm"], 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

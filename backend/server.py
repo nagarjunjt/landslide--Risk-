@@ -31,6 +31,7 @@ from .data_registry import build_data_source_registry, compute_uncertainty_and_s
 from .db import GeoRiskDatabase
 from .dynamic_risk_engine import compute_dynamic_risk_for_study_area
 from .exporters import build_geojson_export, build_inventory_csv, build_json_report, slugify
+from .exposure_engine import compute_exposure_summary, fetch_osm_exposure, parse_uploaded_exposure_geojson
 from .external_apis import fetch_copernicus_dem, fetch_live_weather, fetch_macrostrat_geology, geocode_nominatim
 from .migration import find_legacy_study_areas, migrate_all_legacy_study_areas
 from .raster_gis import compute_risk_zone_areas, generate_risk_zone_polygons_geojson
@@ -869,6 +870,25 @@ def create_app(
             else f"Hypothetical sensitivity analysis ({profile} profile over {win_hours}h) — not a forecast."
         )
 
+        exp_cached = service.db.get_exposure_features(area["id"])
+        exp_baseline = None
+        exp_scenario = None
+        if exp_cached and exp_cached.get("features"):
+            exp_baseline = compute_exposure_summary(
+                area,
+                exp_cached["features"],
+                source_label=exp_cached["source"],
+                dynamic_snapshot=baseline,
+                mode="dynamic",
+            )
+            exp_scenario = compute_exposure_summary(
+                area,
+                exp_cached["features"],
+                source_label=exp_cached["source"],
+                dynamic_snapshot=scenario,
+                mode="dynamic",
+            )
+
         return {
             "hypothetical": True,
             "analysisType": f"{profile}_sensitivity_analysis",
@@ -896,6 +916,8 @@ def create_app(
                 "cells": scenario["cells"],
             },
             "hazardDelta": round(scenario["hazard_score"] - baseline["hazard_score"], 4),
+            "exposureBaseline": exp_baseline,
+            "exposureScenario": exp_scenario,
         }
 
     @fast_app.post("/api/assistant/chat")
@@ -1084,6 +1106,65 @@ def create_app(
         m = "static" if mode == "static" else "dynamic"
         snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours) if m == "dynamic" else None
         return generate_risk_zone_polygons_geojson(area, snap, mode=m)
+
+    @fast_app.get("/api/study-areas/{area_id}/exposure")
+    def api_study_area_exposure(
+        area_id: str,
+        mode: str = Query(default="dynamic"),
+        horizon_hours: int = Query(default=0, ge=0, le=48),
+        refresh: bool = Query(default=False),
+    ):
+        area, cfg = _resolve_area(area_id)
+        area, _, _ = service._compute_for_area(area, cfg)
+        m = "static" if mode == "static" else "dynamic"
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours) if m == "dynamic" else None
+
+        cached = service.db.get_exposure_features(area["id"])
+        features = (cached or {}).get("features") or []
+        source_label = (cached or {}).get("source") or "OpenStreetMap Overpass API"
+        fetch_meta = None
+
+        if (refresh or not cached) and service.allow_external_network:
+            fetched, meta = fetch_osm_exposure(area["bbox"])
+            fetch_meta = meta
+            if fetched:
+                saved = service.db.save_exposure_features(area["id"], "OpenStreetMap Overpass API", fetched)
+                features = saved["features"]
+                source_label = saved["source"]
+
+        summary = compute_exposure_summary(
+            area,
+            features,
+            source_label=source_label,
+            dynamic_snapshot=snap,
+            mode=m,
+        )
+        if fetch_meta and not summary["available"]:
+            summary["fetchMeta"] = fetch_meta
+        summary["studyAreaId"] = area["id"]
+        summary["studyAreaName"] = area["name"]
+        return summary
+
+    @fast_app.post("/api/study-areas/{area_id}/exposure/upload")
+    def api_upload_study_area_exposure(area_id: str, body: dict):
+        area, cfg = _resolve_area(area_id)
+        area, _, _ = service._compute_for_area(area, cfg)
+        try:
+            features = parse_uploaded_exposure_geojson(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved = service.db.save_exposure_features(area["id"], "Uploaded Exposure GeoJSON", features)
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=0)
+        summary = compute_exposure_summary(
+            area,
+            saved["features"],
+            source_label=saved["source"],
+            dynamic_snapshot=snap,
+            mode="dynamic" if snap else "static",
+        )
+        summary["studyAreaId"] = area["id"]
+        summary["studyAreaName"] = area["name"]
+        return summary
 
     # ---------------- Exports & SPA Static Serving ----------------
 

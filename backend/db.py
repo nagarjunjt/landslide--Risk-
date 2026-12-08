@@ -201,6 +201,14 @@ class GeoRiskDatabase:
                     UNIQUE(model_name, model_version)
                 );
 
+                CREATE TABLE IF NOT EXISTS exposure_features (
+                    study_area_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    features_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (study_area_id) REFERENCES study_areas(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS dynamic_risk_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     study_area_id TEXT NOT NULL,
@@ -1504,3 +1512,33 @@ class GeoRiskDatabase:
                 ),
             )
         return self.get_active_ahp_model_config()
+
+    def get_exposure_features(self, area_id: str):
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT source, features_json, updated_at FROM exposure_features WHERE study_area_id = ?",
+                (area_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "source": row["source"],
+                "features": json.loads(row["features_json"]),
+                "updatedAt": row["updated_at"],
+            }
+
+    def save_exposure_features(self, area_id: str, source: str, features: list):
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO exposure_features (study_area_id, source, features_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(study_area_id) DO UPDATE SET
+                    source = excluded.source,
+                    features_json = excluded.features_json,
+                    updated_at = excluded.updated_at
+                """,
+                (area_id, source, json.dumps(features), now),
+            )
+        return self.get_exposure_features(area_id)

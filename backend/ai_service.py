@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 
 from .config import get_gemini_api_key, get_gemini_model
 from .data_registry import build_data_source_registry, compute_uncertainty_and_sensitivity
+from .exposure_engine import compute_exposure_summary
 from .raster_gis import analyze_polygon_risk, compute_risk_zone_areas
 from .validation_engine import run_landslide_validation
 
@@ -288,6 +289,23 @@ class GeminiAssistantService:
     def tool_get_ahp_model_summary(self) -> dict[str, Any]:
         return self.db.get_active_ahp_model_config()
 
+    def tool_get_exposure_summary(
+        self,
+        study_area_id: Optional[str] = None,
+        mode: str = "dynamic",
+        horizon_hours: int = 0,
+    ) -> dict[str, Any]:
+        area = self._resolve_area(study_area_id)
+        m = "static" if str(mode).lower() == "static" else "dynamic"
+        snap = self.db.get_latest_dynamic_risk(area["id"], horizon_hours=int(horizon_hours)) if m == "dynamic" else None
+        cached = self.db.get_exposure_features(area["id"])
+        features = (cached or {}).get("features") or []
+        source_label = (cached or {}).get("source") or "OpenStreetMap Overpass API"
+        res = compute_exposure_summary(area, features, source_label=source_label, dynamic_snapshot=snap, mode=m)
+        res["studyAreaId"] = area["id"]
+        res["studyAreaName"] = area["name"]
+        return res
+
     def tool_get_data_source_registry(self, study_area_id: Optional[str] = None) -> dict[str, Any]:
         area = self._resolve_area(study_area_id)
         snap = self.db.get_latest_dynamic_risk(area["id"], horizon_hours=0)
@@ -465,6 +483,10 @@ class GeminiAssistantService:
             return self._size_limit_result(self.tool_get_data_quality_summary(args.get("study_area_id")))
         if name == "get_ahp_model_summary":
             return self._size_limit_result(self.tool_get_ahp_model_summary())
+        if name == "get_exposure_summary":
+            return self._size_limit_result(self.tool_get_exposure_summary(
+                args.get("study_area_id"), args.get("mode", "dynamic"), args.get("horizon_hours", 0)
+            ))
         if name == "get_data_source_registry":
             return self._size_limit_result(self.tool_get_data_source_registry(args.get("study_area_id")))
         if name == "get_risk_zone_areas":
@@ -600,6 +622,18 @@ class GeminiAssistantService:
                 name="get_ahp_model_summary",
                 description="Get active AHP criteria, pairwise matrix, eigenvector weights, CI, CR, Weighted Overlay method, and model version.",
                 parameters=types.Schema(type="OBJECT", properties={}),
+            ),
+            types.FunctionDeclaration(
+                name="get_exposure_summary",
+                description="Get infrastructure & population exposure inside landslide risk zones (road km, settlements/villages, hospitals/schools) from cached OSM or uploaded GeoJSON.",
+                parameters=types.Schema(
+                    type="OBJECT",
+                    properties={
+                        "study_area_id": types.Schema(type="STRING"),
+                        "mode": types.Schema(type="STRING", description="'dynamic' or 'static'"),
+                        "horizon_hours": types.Schema(type="INTEGER"),
+                    },
+                ),
             ),
             types.FunctionDeclaration(
                 name="get_data_source_registry",

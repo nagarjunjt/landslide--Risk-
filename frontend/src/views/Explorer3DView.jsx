@@ -91,6 +91,8 @@ export default function Explorer3DView({
   const [panelTab, setPanelTab] = useState('inspector'); // 'inspector' | 'areas' | 'quality'
   const [accuracyReport, setAccuracyReport] = useState(null);
   const [riskZonePolygons, setRiskZonePolygons] = useState(null);
+  const [exposureSummary, setExposureSummary] = useState(null);
+  const [loadingExposure, setLoadingExposure] = useState(false);
 
   // Environmental Scenario Controls (above the map)
   const [windowHours, setWindowHours] = useState(24);
@@ -157,10 +159,50 @@ export default function Explorer3DView({
       .catch(() => {
         if (!cancelled) setRiskZonePolygons(null);
       });
+    api
+      .getExposure(studyArea.id, zoneMode, horizon, false)
+      .then((res) => {
+        if (!cancelled) setExposureSummary(res);
+      })
+      .catch(() => {
+        if (!cancelled) setExposureSummary(null);
+      });
     return () => {
       cancelled = true;
     };
   }, [visible, studyArea?.id, horizon, layerMode, activeSnapshot?.validTimeUtc]);
+
+  const handleRefreshExposure = async () => {
+    if (!studyArea?.id) return;
+    setLoadingExposure(true);
+    try {
+      const zoneMode = layerMode === 'static' ? 'static' : activeSnapshot ? 'dynamic' : 'static';
+      const res = await api.getExposure(studyArea.id, zoneMode, horizon, true);
+      setExposureSummary(res);
+      onNotify(res.available ? `Loaded ${res.totalRoadKm} km roads & ${res.totalSettlements} settlements` : res.statusMessage, 'info');
+    } catch (err) {
+      onNotify(`Exposure refresh failed: ${err.message}`, 'info');
+    } finally {
+      setLoadingExposure(false);
+    }
+  };
+
+  const handleUploadExposureFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !studyArea?.id) return;
+    setLoadingExposure(true);
+    try {
+      const parsed = JSON.parse(await file.text());
+      const res = await api.uploadExposureGeoJson(studyArea.id, parsed);
+      setExposureSummary(res);
+      onNotify(`Uploaded exposure GeoJSON (${res.totalRoadKm} km roads, ${res.totalSettlements} settlements)`, 'info');
+    } catch (err) {
+      onNotify(`Exposure upload failed: ${err.message}`, 'info');
+    } finally {
+      setLoadingExposure(false);
+    }
+  };
 
   const handleStepHorizon = (dir) => {
     if (availableHorizons.length <= 1) return;
@@ -1192,6 +1234,72 @@ export default function Explorer3DView({
                     >
                       Export Zone Polygons (GeoJSON)
                     </a>
+
+                    {/* Exposure & Consequence Card */}
+                    {(() => {
+                      const activeExp = scenarioResult?.exposureScenario || exposureSummary;
+                      const baseExp = scenarioResult?.exposureBaseline;
+                      return (
+                        <div className="p-2.5 rounded bg-slate-900/90 border border-slate-800 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-slate-200">Exposure &amp; Impact</span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {activeExp?.available ? activeExp.source : 'Unavailable'}
+                            </span>
+                          </div>
+                          {activeExp?.available ? (
+                            <>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">High/VH Roads</span>
+                                <span className="font-mono font-bold text-orange-300">
+                                  {activeExp.highAndVeryHighRoadKm} / {activeExp.totalRoadKm} km
+                                  {baseExp ? ` (was ${baseExp.highAndVeryHighRoadKm})` : ''}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">High/VH Settlements</span>
+                                <span className="font-mono font-bold text-amber-300">
+                                  {activeExp.highAndVeryHighSettlements} / {activeExp.totalSettlements}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">Critical Facilities</span>
+                                <span className="font-mono font-bold text-cyan-300">
+                                  {activeExp.highAndVeryHighFacilities} / {activeExp.totalFacilities}
+                                </span>
+                              </div>
+                              {activeExp.exposedSettlementNames?.length > 0 && (
+                                <div className="text-[10px] text-slate-300 pt-1 border-t border-slate-800">
+                                  <strong>Exposed:</strong> {activeExp.exposedSettlementNames.slice(0, 5).join(', ')}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div className="text-[10px] text-amber-300">
+                              {activeExp?.statusMessage || 'Exposure data unavailable — retry OSM fetch or upload GeoJSON.'}
+                            </div>
+                          )}
+                          <div className="grid grid-cols-2 gap-1.5 pt-1">
+                            <button
+                              onClick={handleRefreshExposure}
+                              disabled={loadingExposure}
+                              className="py-1 px-2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-[10px] cursor-pointer disabled:opacity-50"
+                            >
+                              {loadingExposure ? 'Loading...' : 'Retry OSM Fetch'}
+                            </button>
+                            <label className="py-1 px-2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-semibold text-[10px] text-center cursor-pointer">
+                              Upload GeoJSON
+                              <input
+                                type="file"
+                                accept=".geojson,.json"
+                                onChange={handleUploadExposureFile}
+                                className="hidden"
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </>
                 );
               })() : (
