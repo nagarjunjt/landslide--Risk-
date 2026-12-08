@@ -63,7 +63,7 @@ export default function Explorer3DView({
   const [showRiskLayer, setShowRiskLayer] = useState(true);
   const [layerOpacity, setLayerOpacity] = useState(0.62);
   const [terrainEnabled, setTerrainEnabled] = useState(true);
-  const [terrainExaggeration, setTerrainExaggeration] = useState(1.5);
+  const [terrainExaggeration, setTerrainExaggeration] = useState(2.0);
   const [showGridLines, setShowGridLines] = useState(false);
   const [showReferenceLayer, setShowReferenceLayer] = useState(true);
   const [showIndiaOutline, setShowIndiaOutline] = useState(true);
@@ -93,6 +93,8 @@ export default function Explorer3DView({
   const [riskZonePolygons, setRiskZonePolygons] = useState(null);
   const [exposureSummary, setExposureSummary] = useState(null);
   const [loadingExposure, setLoadingExposure] = useState(false);
+  const [showRunoutSim, setShowRunoutSim] = useState(false);
+  const [runoutSimulation, setRunoutSimulation] = useState(null);
 
   // Environmental Scenario Controls (above the map)
   const [windowHours, setWindowHours] = useState(24);
@@ -167,10 +169,20 @@ export default function Explorer3DView({
       .catch(() => {
         if (!cancelled) setExposureSummary(null);
       });
+    if (showRunoutSim) {
+      api
+        .getRunoutSimulation(studyArea.id, horizon, 22.0)
+        .then((res) => {
+          if (!cancelled) setRunoutSimulation(res);
+        })
+        .catch(() => {
+          if (!cancelled) setRunoutSimulation(null);
+        });
+    }
     return () => {
       cancelled = true;
     };
-  }, [visible, studyArea?.id, horizon, layerMode, activeSnapshot?.validTimeUtc]);
+  }, [visible, studyArea?.id, horizon, layerMode, activeSnapshot?.validTimeUtc, showRunoutSim]);
 
   const handleRefreshExposure = async () => {
     if (!studyArea?.id) return;
@@ -792,6 +804,8 @@ export default function Explorer3DView({
               showGridLines={showGridLines}
               showReferenceLayer={showReferenceLayer}
               riskZonePolygons={riskZonePolygons}
+              roadFeatures={(scenarioResult?.exposureScenario || exposureSummary)?.roadFeatures || []}
+              runoutSimulation={showRunoutSim ? (scenarioResult?.runoutSimulation || runoutSimulation) : null}
               showIndiaOutline={showIndiaOutline}
               showBoundary={showBoundary}
               showWeatherSamples={showWeatherSamples}
@@ -830,6 +844,17 @@ export default function Explorer3DView({
                 className="px-2 py-1.5 rounded bg-cyan-700/90 hover:bg-cyan-600 border border-cyan-500/60 text-[11px] font-bold text-white cursor-pointer"
               >
                 Peak Risk Cell
+              </button>
+              <button
+                onClick={() => setShowRunoutSim((v) => !v)}
+                className={`px-2 py-1.5 rounded border text-[11px] font-bold transition cursor-pointer ${
+                  showRunoutSim
+                    ? 'bg-rose-600 border-rose-400 text-white shadow'
+                    : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-rose-300'
+                }`}
+                title="Simulate illustrative D8 downslope landslide runout paths & potential road/settlement impact"
+              >
+                {showRunoutSim ? 'Hide Slide Sim' : 'Simulate Slide Path'}
               </button>
               <div className="hidden md:flex items-center bg-slate-900/90 border border-slate-700 rounded p-0.5 gap-0.5">
                 {[
@@ -1314,6 +1339,47 @@ export default function Explorer3DView({
                               />
                             </label>
                           </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Downslope Landslide Runout & Damage Simulation Card */}
+                    {showRunoutSim && (() => {
+                      const sim = scenarioResult?.runoutSimulation || runoutSimulation;
+                      return (
+                        <div className="p-2.5 rounded bg-rose-950/30 border border-rose-800/60 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-rose-200">Runout &amp; Damage Simulation</span>
+                            <span className="text-[10px] font-mono text-rose-300">
+                              {sim?.initiationCount ?? 0} paths
+                            </span>
+                          </div>
+                          {sim?.available ? (
+                            <>
+                              <div className="text-[10px] text-slate-300">{sim.statusMessage}</div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">Roads in Runout Path</span>
+                                <span className="font-mono font-bold text-rose-300">
+                                  {sim.impactedRoadCount} ({sim.impactedRoadKm} km)
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">Settlements / Facilities</span>
+                                <span className="font-mono text-amber-300">
+                                  {sim.impactedSettlements?.length ?? 0} / {sim.impactedFacilities?.length ?? 0}
+                                </span>
+                              </div>
+                              {sim.impactedRoads?.length > 0 && (
+                                <div className="text-[10px] text-rose-200 pt-1 border-t border-rose-900/50">
+                                  <strong>Impacted Roads:</strong>{' '}
+                                  {sim.impactedRoads.slice(0, 4).map((r) => `${r.name} (${r.impactedKm}km)`).join(', ')}
+                                </div>
+                              )}
+                              <div className="text-[9px] text-slate-400 italic pt-1">{sim.disclaimer}</div>
+                            </>
+                          ) : (
+                            <div className="text-[10px] text-slate-400">Computing downslope runout paths…</div>
+                          )}
                         </div>
                       );
                     })()}

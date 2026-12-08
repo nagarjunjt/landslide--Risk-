@@ -25,16 +25,16 @@ function computeObliqueStudyAreaView(studyArea) {
     };
   }
 
-  // Oblique 3D perspective: offset south of centroid looking north across hills & valleys
+  // Dramatic Apple-Maps-style oblique 3D terrain flyover
   const spanMeters = diagDeg * 111320;
-  const heightMeters = Math.max(12000, Math.min(180000, spanMeters * 0.62));
-  const southOffsetDeg = Math.max(0.12, latSpan * 0.82);
+  const heightMeters = Math.max(6500, Math.min(55000, spanMeters * 0.34));
+  const southOffsetDeg = Math.max(0.08, latSpan * 0.65);
 
   return {
     destination: Cesium.Cartesian3.fromDegrees(cLng, cLat - southOffsetDeg, heightMeters),
     orientation: {
-      heading: Cesium.Math.toRadians(6),
-      pitch: Cesium.Math.toRadians(-31),
+      heading: Cesium.Math.toRadians(12),
+      pitch: Cesium.Math.toRadians(-22),
       roll: 0,
     },
   };
@@ -49,10 +49,12 @@ export default function CesiumGlobe({
   showRiskLayer = true,
   layerOpacity = 0.62,
   terrainEnabled = true,
-  terrainExaggeration = 1.5,
+  terrainExaggeration = 2.0,
   showGridLines = false,
   showReferenceLayer = true,
   riskZonePolygons = null,
+  roadFeatures = [],
+  runoutSimulation = null,
   showIndiaOutline = true,
   showBoundary = true,
   showWeatherSamples = true,
@@ -127,7 +129,7 @@ export default function CesiumGlobe({
       // Non-fatal tile fetch error
     });
     const labelsLayer = viewer.imageryLayers.addImageryProvider(labelsProvider);
-    labelsLayer.alpha = 0.32;
+    labelsLayer.alpha = 0.50;
     labelsLayer.show = showReferenceLayer;
     refLayersRef.current = { roads: null, labels: labelsLayer };
 
@@ -499,6 +501,60 @@ export default function CesiumGlobe({
         });
       });
 
+    // Terrain-clamped 3D vector roads (highlighted orange/red when inside High/Very High risk zones)
+    if (showReferenceLayer && Array.isArray(roadFeatures) && roadFeatures.length > 0) {
+      roadFeatures.slice(0, 180).forEach((rd, idx) => {
+        if (!rd?.coordinates || rd.coordinates.length < 2) return;
+        const isHigh = rd.riskClass === 'High' || rd.riskClass === 'Very High';
+        const isMod = rd.riskClass === 'Moderate';
+        const roadColor = isHigh
+          ? Cesium.Color.fromCssColorString('#fb7185')
+          : isMod
+          ? Cesium.Color.fromCssColorString('#fbbf24')
+          : Cesium.Color.fromCssColorString('#f8fafc').withAlpha(0.75);
+        overlaysDs.entities.add({
+          id: `road-3d-${idx}`,
+          polyline: {
+            positions: rd.coordinates.map(([lng, lat]) => Cesium.Cartesian3.fromDegrees(lng, lat)),
+            width: isHigh ? 3.2 : 2.0,
+            material: roadColor,
+            clampToGround: true,
+          },
+        });
+      });
+    }
+
+    // Simulated 3D landslide initiation & downslope runout paths
+    if (runoutSimulation?.runoutPaths?.length) {
+      runoutSimulation.runoutPaths.forEach((rp, idx) => {
+        if (!rp?.coordinates || rp.coordinates.length < 2) return;
+        const positions = rp.coordinates.map(([lng, lat]) => Cesium.Cartesian3.fromDegrees(lng, lat));
+        overlaysDs.entities.add({
+          id: `runout-path-${idx}`,
+          polyline: {
+            positions,
+            width: 4.2,
+            material: new Cesium.PolylineArrowMaterialProperty(
+              Cesium.Color.fromCssColorString('#f43f5e')
+            ),
+            clampToGround: true,
+          },
+        });
+        overlaysDs.entities.add({
+          id: `runout-start-${idx}`,
+          position: positions[0],
+          point: {
+            pixelSize: 9,
+            color: Cesium.Color.fromCssColorString('#e11d48'),
+            outlineColor: Cesium.Color.WHITE,
+            outlineWidth: 2,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        });
+      });
+    }
+
     const samples = dynamicSnapshot?.factors?.spatialSampling?.samples || [];
     if (showWeatherSamples && samples.length > 0) {
       samples.forEach((sp) => {
@@ -533,7 +589,10 @@ export default function CesiumGlobe({
     dynamicSnapshot,
     showRiskLayer,
     riskZonePolygons,
+    roadFeatures,
+    runoutSimulation,
     showGridLines,
+    showReferenceLayer,
     showIndiaOutline,
     showBoundary,
     showWeatherSamples,

@@ -31,7 +31,7 @@ from .data_registry import build_data_source_registry, compute_uncertainty_and_s
 from .db import GeoRiskDatabase
 from .dynamic_risk_engine import compute_dynamic_risk_for_study_area
 from .exporters import build_geojson_export, build_inventory_csv, build_json_report, slugify
-from .exposure_engine import compute_exposure_summary, fetch_osm_exposure, parse_uploaded_exposure_geojson
+from .exposure_engine import compute_exposure_summary, fetch_osm_exposure, parse_uploaded_exposure_geojson, simulate_landslide_runout
 from .external_apis import fetch_copernicus_dem, fetch_live_weather, fetch_macrostrat_geology, geocode_nominatim
 from .migration import find_legacy_study_areas, migrate_all_legacy_study_areas
 from .raster_gis import compute_risk_zone_areas, generate_risk_zone_polygons_geojson
@@ -889,6 +889,13 @@ def create_app(
                 mode="dynamic",
             )
 
+        runout_sim = simulate_landslide_runout(
+            area,
+            scenario,
+            scenario_cells=scenario["cells"],
+            exposure_features=(exp_cached or {}).get("features") or [],
+        )
+
         return {
             "hypothetical": True,
             "analysisType": f"{profile}_sensitivity_analysis",
@@ -918,6 +925,7 @@ def create_app(
             "hazardDelta": round(scenario["hazard_score"] - baseline["hazard_score"], 4),
             "exposureBaseline": exp_baseline,
             "exposureScenario": exp_scenario,
+            "runoutSimulation": runout_sim,
         }
 
     @fast_app.post("/api/assistant/chat")
@@ -1145,6 +1153,27 @@ def create_app(
         summary["studyAreaName"] = area["name"]
         return summary
 
+    @fast_app.get("/api/study-areas/{area_id}/runout-simulation")
+    def api_study_area_runout_simulation(
+        area_id: str,
+        horizon_hours: int = Query(default=0, ge=0, le=48),
+        reach_angle_deg: float = Query(default=22.0, ge=10.0, le=45.0),
+    ):
+        area, cfg = _resolve_area(area_id)
+        area, _, _ = service._compute_for_area(area, cfg)
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours)
+        cached = service.db.get_exposure_features(area["id"])
+        features = (cached or {}).get("features") or []
+        sim = simulate_landslide_runout(
+            area,
+            snap,
+            exposure_features=features,
+            reach_angle_deg=reach_angle_deg,
+        )
+        sim["studyAreaId"] = area["id"]
+        sim["studyAreaName"] = area["name"]
+        return sim
+
     @fast_app.post("/api/study-areas/{area_id}/exposure/upload")
     def api_upload_study_area_exposure(area_id: str, body: dict):
         area, cfg = _resolve_area(area_id)
@@ -1165,6 +1194,27 @@ def create_app(
         summary["studyAreaId"] = area["id"]
         summary["studyAreaName"] = area["name"]
         return summary
+
+    @fast_app.get("/api/study-areas/{area_id}/runout-simulation")
+    def api_study_area_runout_simulation(
+        area_id: str,
+        horizon_hours: int = Query(default=0, ge=0, le=48),
+        reach_angle_deg: float = Query(default=22.0, ge=10.0, le=45.0),
+    ):
+        area, cfg = _resolve_area(area_id)
+        area, _, _ = service._compute_for_area(area, cfg)
+        snap = service.db.get_latest_dynamic_risk(area["id"], horizon_hours=horizon_hours)
+        cached = service.db.get_exposure_features(area["id"])
+        features = (cached or {}).get("features") or []
+        sim = simulate_landslide_runout(
+            area,
+            snap,
+            exposure_features=features,
+            reach_angle_deg=reach_angle_deg,
+        )
+        sim["studyAreaId"] = area["id"]
+        sim["studyAreaName"] = area["name"]
+        return sim
 
     # ---------------- Exports & SPA Static Serving ----------------
 

@@ -277,6 +277,14 @@ class AccuracyUpgradeTests(unittest.TestCase):
             self.assertTrue(exp_tool["available"])
             self.assertGreater(exp_tool["totalRoadKm"], 15.0)
 
+            r_sim = client.get("/api/study-areas/kodagu/runout-simulation")
+            self.assertEqual(r_sim.status_code, 200)
+            sim = r_sim.json()
+            self.assertTrue(sim["available"])
+            self.assertIn("uncalibrated", sim["disclaimer"].lower())
+            self.assertGreater(sim["initiationCount"], 0)
+            self.assertGreater(len(sim["runoutPaths"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

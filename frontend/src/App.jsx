@@ -17,8 +17,8 @@ import InventoryView from './views/InventoryView';
 import ReportsView from './views/ReportsView';
 
 export default function App() {
-  const [activeView, setActiveView] = useState('dashboard');
-  const [hasVisited3D, setHasVisited3D] = useState(false);
+  const [activeView, setActiveView] = useState('3d-explorer');
+  const [hasVisited3D, setHasVisited3D] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [weatherMode, setWeatherMode] = useState('demo');

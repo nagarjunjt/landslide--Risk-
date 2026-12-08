@@ -226,7 +226,8 @@ def compute_exposure_summary(
     at_risk_road_count = 0
     total_settlements = 0
     total_facilities = 0
-    exposed_roads: list[dict[str, Any]] = []
+    exposed_roads = []
+    road_geometries_for_map: list[dict[str, Any]] = []
     high_settlement_names: list[str] = []
     high_facility_names: list[str] = []
     risk_rank = {"Very High": 4, "High": 3, "Moderate": 2, "Low": 1, "Very Low": 0}
@@ -279,6 +280,13 @@ def compute_exposure_summary(
                     "riskClass": best_cls,
                     "exposedKm": round(exposed_high_km if exposed_high_km > 0 else exposed_mod_km, 2),
                 })
+            if len(road_geometries_for_map) < 200 and g.geom_type == "LineString":
+                road_geometries_for_map.append({
+                    "name": name,
+                    "subtype": subtype,
+                    "riskClass": best_cls or "Very Low",
+                    "coordinates": [[round(float(x), 5), round(float(y), 5)] for x, y in list(g.coords)[:60]],
+                })
         elif cat in ("settlement", "facility"):
             if cat == "settlement":
                 total_settlements += 1
@@ -324,7 +332,177 @@ def compute_exposure_summary(
         "totalFacilities": total_facilities,
         "highAndVeryHighFacilities": high_facilities,
         "exposedRoads": exposed_roads[:25],
+        "roadFeatures": road_geometries_for_map,
         "exposedSettlementNames": high_settlement_names,
         "exposedFacilityNames": high_facility_names,
         "byRiskZone": by_zone,
+    }
+
+
+def simulate_landslide_runout(
+    study_area: dict[str, Any],
+    dynamic_snapshot: dict[str, Any] | None = None,
+    *,
+    scenario_cells: list[dict[str, Any]] | None = None,
+    exposure_features: list[dict[str, Any]] | None = None,
+    reach_angle_deg: float = 22.0,
+) -> dict[str, Any]:
+    """
+    Trace illustrative D8 downslope topographic runout paths from high-hazard initiation cells
+    and intersect the resulting corridor with roads, settlements, and critical facilities.
+    Explicitly marked uncalibrated empirical reach-angle screening (not a geotechnical prediction).
+    """
+    from shapely.geometry import mapping
+    from shapely.ops import unary_union
+
+    dem_grid = study_area.get("demGrid") or []
+    if not dem_grid:
+        return {"available": False, "statusMessage": "No DEM grid available for runout simulation."}
+
+    by_rc = {(c["row"], c["col"]): c for c in dem_grid}
+    dyn_source = scenario_cells or (dynamic_snapshot or {}).get("cells") or []
+    dyn_map = {c["id"]: c for c in dyn_source}
+
+    candidates = []
+    for c in dem_grid:
+        if not c.get("inside", True) or c.get("riskExcluded") or (c.get("elev") is not None and float(c["elev"]) <= 5.0):
+            continue
+        dc = dyn_map.get(c["id"])
+        h_score = float(dc["hazardScore"]) if (dc and dc.get("hazardScore") is not None) else float(c.get("susceptibilityScore") or 0.0)
+        if h_score >= 0.25:
+            candidates.append((h_score, c))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    # Focus on Moderate/High/Very High initiation cells (top 8 max)
+    initiation = [item for item in candidates if item[0] >= 0.40][:8]
+    if not initiation:
+        initiation = candidates[:5]
+
+    if not initiation:
+        return {
+            "available": True,
+            "disclaimer": "Illustrative empirical reach-angle screening (uncalibrated) — not a site-specific geotechnical prediction.",
+            "initiationCount": 0,
+            "runoutPaths": [],
+            "runoutFootprintGeoJson": {"type": "FeatureCollection", "features": []},
+            "impactedRoadCount": 0,
+            "impactedRoadKm": 0.0,
+            "impactedRoads": [],
+            "impactedSettlements": [],
+            "impactedFacilities": [],
+            "statusMessage": "No cells exceed the minimum hazard threshold (0.25) under current rainfall & soil moisture.",
+        }
+
+    runout_paths = []
+    buffer_geoms = []
+    tan_alpha = max(0.15, math.tan(math.radians(float(reach_angle_deg))))
+
+    for h_score, start in initiation:
+        path_cells = [start]
+        visited = {(start["row"], start["col"])}
+        curr = start
+        start_elev = float(start.get("elev") or 0.0)
+
+        for _ in range(12):
+            r, col = curr["row"], curr["col"]
+            curr_elev = float(curr.get("elev") or 0.0)
+            best_nbr = None
+            best_drop = 0.0
+            for dr in (-1, 0, 1):
+                for dc_i in (-1, 0, 1):
+                    if dr == 0 and dc_i == 0:
+                        continue
+                    nbr = by_rc.get((r + dr, col + dc_i))
+                    if not nbr or (nbr["row"], nbr["col"]) in visited:
+                        continue
+                    nbr_elev = float(nbr.get("elev") or 0.0)
+                    drop = curr_elev - nbr_elev
+                    if drop > best_drop:
+                        best_drop = drop
+                        best_nbr = nbr
+            if not best_nbr:
+                break
+            path_cells.append(best_nbr)
+            visited.add((best_nbr["row"], best_nbr["col"]))
+            curr = best_nbr
+            if float(curr.get("elev") or 0.0) <= 5.0:
+                break
+            # Stop if horizontal runout exceeds empirical reach length L = dZ / tan(alpha)
+            kx, ky = _wgs84_meters_per_degree(start["lat"])
+            dist_m = math.hypot((curr["lng"] - start["lng"]) * kx, (curr["lat"] - start["lat"]) * ky)
+            drop_total = max(10.0, start_elev - float(curr.get("elev") or 0.0))
+            if dist_m > (drop_total / tan_alpha) * 1.4:
+                break
+
+        coords = [[round(float(c["lng"]), 5), round(float(c["lat"]), 5)] for c in path_cells]
+        if len(coords) == 1:
+            # Extend slightly down-aspect if isolated peak cell
+            ang = math.radians(float(start.get("aspectDeg") or 180.0))
+            coords.append([round(coords[0][0] + 0.012 * math.sin(ang), 5), round(coords[0][1] + 0.012 * math.cos(ang), 5)])
+
+        line = LineString(coords)
+        length_km = round(_line_length_km_wgs84(line), 2)
+        drop_m = round(max(0.0, start_elev - float(path_cells[-1].get("elev") or 0.0)))
+        buffer_geoms.append(line.buffer(0.008))
+
+        runout_paths.append({
+            "sourceCellId": start["id"],
+            "sourceHazard": round(h_score, 3),
+            "sourceSlopeDeg": start.get("slope"),
+            "startElevM": round(start_elev),
+            "endElevM": round(float(path_cells[-1].get("elev") or 0.0)),
+            "dropM": drop_m,
+            "lengthKm": length_km,
+            "coordinates": coords,
+        })
+
+    footprint = unary_union(buffer_geoms) if buffer_geoms else None
+    footprint_fc = (
+        {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"type": "runout_corridor"}, "geometry": mapping(footprint)}]}
+        if footprint is not None and not footprint.is_empty
+        else {"type": "FeatureCollection", "features": []}
+    )
+
+    impacted_roads = []
+    impacted_road_km = 0.0
+    impacted_settlements = []
+    impacted_facilities = []
+
+    if footprint is not None and not footprint.is_empty and exposure_features:
+        for item in exposure_features:
+            cat = item.get("category")
+            name = str(item.get("name") or "Unnamed")
+            try:
+                g = shape(item["geometry"])
+                if not g.is_valid:
+                    g = make_valid(g)
+            except Exception:
+                continue
+            if g.is_empty:
+                continue
+            if cat == "road" and isinstance(g, (LineString, MultiLineString)):
+                inter = g.intersection(footprint)
+                if not inter.is_empty:
+                    km = round(_line_length_km_wgs84(inter), 2)
+                    if km > 0:
+                        impacted_road_km += km
+                        impacted_roads.append({"name": name, "impactedKm": km})
+            elif cat == "settlement" and footprint.intersects(g):
+                impacted_settlements.append(name)
+            elif cat == "facility" and footprint.intersects(g):
+                impacted_facilities.append(name)
+
+    return {
+        "available": True,
+        "disclaimer": "Illustrative empirical reach-angle screening (uncalibrated) — not a site-specific geotechnical prediction.",
+        "reachAngleDeg": reach_angle_deg,
+        "initiationCount": len(runout_paths),
+        "runoutPaths": runout_paths,
+        "runoutFootprintGeoJson": footprint_fc,
+        "impactedRoadCount": len(impacted_roads),
+        "impactedRoadKm": round(impacted_road_km, 2),
+        "impactedRoads": impacted_roads[:15],
+        "impactedSettlements": impacted_settlements[:15],
+        "impactedFacilities": impacted_facilities[:15],
+        "statusMessage": f"Simulated {len(runout_paths)} downslope landslide runout paths from highest-hazard slopes.",
     }

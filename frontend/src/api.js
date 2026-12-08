@@ -89,4 +89,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(geojson),
     }),
+  getRunoutSimulation: (studyAreaId, horizonHours = 0, reachAngleDeg = 22.0) =>
+    request(`/api/study-areas/${encodeURIComponent(studyAreaId)}/runout-simulation?horizon_hours=${horizonHours}&reach_angle_deg=${reachAngleDeg}`),
 };
