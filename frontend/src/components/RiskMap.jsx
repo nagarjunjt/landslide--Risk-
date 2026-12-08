@@ -200,6 +200,31 @@ export default function RiskMap({
     (studyArea.demGrid || [])
       .filter((c) => c.inside)
       .forEach((cell) => {
+        const isExcluded = Boolean(cell.riskExcluded) || (cell.elev != null && Number(cell.elev) <= 5);
+        if (isExcluded) {
+          const rect = L.rectangle(cell.bounds, {
+            color: 'transparent',
+            weight: 0,
+            fillColor: 'transparent',
+            fillOpacity: 0,
+          });
+          rect.bindPopup(`
+            <div style="min-width:220px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                <span style="font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;">Grid Cell R${cell.row + 1}·C${cell.col + 1}</span>
+                <span style="font-size:10px;font-weight:800;color:#fff;background:#475569;padding:2px 8px;border-radius:999px;">No Risk</span>
+              </div>
+              <div style="font-size:12px;font-weight:700;color:#0f172a;margin-bottom:6px;">${escapeHtml(cell.excludedReason || 'Sea / Ocean or Elevation <= 5m')}</div>
+              <div style="font-size:11px;color:#475569;line-height:1.65;">
+                <div><strong>DEM Elevation:</strong> ${cell.elev} m ASL</div>
+                <div><strong>Terrain Slope:</strong> ${cell.slope}°</div>
+                <div><strong>Center:</strong> ${cell.lat.toFixed(4)}°N, ${cell.lng.toFixed(4)}°E</div>
+              </div>
+            </div>
+          `);
+          rect.addTo(groups.zones);
+          return;
+        }
         const dynCell = dynById.get(cell.id);
         const cellRain24 = dynCell?.rain24hMm ?? fallbackRain24;
         const cellSoilPct = dynCell?.soilMoisturePct ?? fallbackSoilPct;

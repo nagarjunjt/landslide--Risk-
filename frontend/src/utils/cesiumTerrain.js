@@ -266,6 +266,7 @@ export function buildRiskSurfaceDataUrl({
   const fallbackSoil = dynamicSnapshot?.factors?.soilMoisturePct;
 
   const points = [];
+  const allInside = [];
   let sumDLat = 0;
   let sumDLng = 0;
   let spacingCount = 0;
@@ -273,6 +274,18 @@ export function buildRiskSurfaceDataUrl({
   studyArea.demGrid
     .filter((c) => c.inside)
     .forEach((cell) => {
+      const isExcluded = Boolean(cell.riskExcluded) || (Number.isFinite(cell.elev) && cell.elev <= 5);
+      allInside.push({ lat: cell.lat, lng: cell.lng, excluded: isExcluded });
+
+      if (isExcluded) {
+        if (cell.bounds?.length === 2) {
+          sumDLat += Math.abs(cell.bounds[1][0] - cell.bounds[0][0]);
+          sumDLng += Math.abs(cell.bounds[1][1] - cell.bounds[0][1]);
+          spacingCount += 1;
+        }
+        return;
+      }
+
       const dynCell = dynMap.get(cell.id);
       let val = null;
 
@@ -332,6 +345,23 @@ export function buildRiskSurfaceDataUrl({
     const lat = maxLat - ((py + 0.5) / height) * latSpan;
     for (let px = 0; px < width; px += 1) {
       const lng = minLng + ((px + 0.5) / width) * lngSpan;
+
+      // Mask sea/ocean & <=5m areas as transparent (no risk calculated)
+      let nearestDist2 = Infinity;
+      let nearestExcluded = false;
+      for (let i = 0; i < allInside.length; i += 1) {
+        const c = allInside[i];
+        const d2 = (lat - c.lat) * (lat - c.lat) + (lng - c.lng) * (lng - c.lng);
+        if (d2 < nearestDist2) {
+          nearestDist2 = d2;
+          nearestExcluded = c.excluded;
+        }
+      }
+      if (nearestExcluded) {
+        const idx = (py * width + px) * 4;
+        data[idx + 3] = 0;
+        continue;
+      }
 
       let wSum = 0;
       let vSum = 0;

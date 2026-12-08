@@ -377,7 +377,13 @@ def compute_susceptibility(
     )
 
     cell_count_by_class = {"Very Low": 0, "Low": 0, "Moderate": 0, "High": 0, "Very High": 0}
-    active_cells = [c for c in dem_grid if c.get("inside", True) and not c.get("incomplete", False)]
+    active_cells = [
+        c for c in dem_grid
+        if c.get("inside", True)
+        and not c.get("incomplete", False)
+        and not c.get("riskExcluded", False)
+        and c.get("lsi") is not None
+    ]
     rain_rating = min(100, max(15, round((rain["current24h"] / 120.0) * 100)))
     soil_rating = min(100, max(15, round((rain["soilMoisturePct"] / 55.0) * 100)))
 
@@ -391,40 +397,49 @@ def compute_susceptibility(
             if sc.get(k) is not None:
                 crit_sums[k] += float(sc[k])
 
-    n_active = max(1, len(active_cells))
-    mean_lsi = sum(c["lsi"] for c in active_cells) / n_active
-    max_lsi = max(c["lsi"] for c in active_cells)
+    n_active = len(active_cells)
+    if n_active == 0:
+        mean_lsi = 1.0
+        max_lsi = 1.0
+        composite_score = 0.0
+        high_risk_pct = 0.0
+        area_by_class = {cls: 0 for cls in cell_count_by_class}
+        static_avg_pct = {k: 0 for k in DEFAULT_CRITERIA_KEYS}
+        overall_risk = "NO RISK"
+    else:
+        mean_lsi = sum(c["lsi"] for c in active_cells) / n_active
+        max_lsi = max(c["lsi"] for c in active_cells)
 
-    raw_composite = ((mean_lsi * 0.52 + max_lsi * 0.48) - 1.0) / 4.0
-    composite_score = round(max(0.10, min(0.98, raw_composite)), 2)
+        raw_composite = ((mean_lsi * 0.52 + max_lsi * 0.48) - 1.0) / 4.0
+        composite_score = round(max(0.10, min(0.98, raw_composite)), 2)
 
-    high_count = cell_count_by_class["High"] + cell_count_by_class["Very High"]
-    high_risk_pct = round((high_count / n_active) * 100.0, 1)
+        high_count = cell_count_by_class["High"] + cell_count_by_class["Very High"]
+        high_risk_pct = round((high_count / n_active) * 100.0, 1)
 
-    area_by_class = {
-        cls: round((cnt / n_active) * area_km2)
-        for cls, cnt in cell_count_by_class.items()
-    }
-    static_avg_pct = {
-        k: round((crit_sums[k] / n_active) * 100.0)
-        for k in DEFAULT_CRITERIA_KEYS
-    }
+        area_by_class = {
+            cls: round((cnt / n_active) * area_km2)
+            for cls, cnt in cell_count_by_class.items()
+        }
+        static_avg_pct = {
+            k: round((crit_sums[k] / n_active) * 100.0)
+            for k in DEFAULT_CRITERIA_KEYS
+        }
+        overall_risk = "LOW"
+        if composite_score >= 0.80 or rain["current24h"] >= 115:
+            overall_risk = "CRITICAL"
+        elif composite_score >= thresholds["riskScore"] or rain["current24h"] >= thresholds["rainMm"]:
+            overall_risk = "HIGH"
+        elif composite_score >= 0.45:
+            overall_risk = "MODERATE"
+
     factor_avg_pct = {
-        "slope": static_avg_pct.get("slope", 50),
+        "slope": static_avg_pct.get("slope", 0),
         "rainfall": rain_rating,
-        "lulc": static_avg_pct.get("lulc_proxy", 50),
-        "geology": static_avg_pct.get("geology_proxy", 50),
+        "lulc": static_avg_pct.get("lulc_proxy", 0),
+        "geology": static_avg_pct.get("geology_proxy", 0),
         "soil": soil_rating,
-        "drainage": static_avg_pct.get("drainage", 50),
+        "drainage": static_avg_pct.get("drainage", 0),
     }
-
-    overall_risk = "LOW"
-    if composite_score >= 0.80 or rain["current24h"] >= 115:
-        overall_risk = "CRITICAL"
-    elif composite_score >= thresholds["riskScore"] or rain["current24h"] >= thresholds["rainMm"]:
-        overall_risk = "HIGH"
-    elif composite_score >= 0.45:
-        overall_risk = "MODERATE"
 
     validation = run_landslide_validation(dem_grid, inventory, score_key="susceptibilityScore")
     hit_rate_pct = round(validation["recall"] * 100.0, 1) if validation.get("available") and validation.get("recall") is not None else None
@@ -450,7 +465,10 @@ def compute_susceptibility(
 
 def generate_dem_hotspots(name, dem_grid, rain_data):
     """Auto-generate up to 6 DEM-detected hotspot events for custom study areas."""
-    active_cells = [c for c in dem_grid if c.get("inside", True)]
+    active_cells = [
+        c for c in dem_grid
+        if c.get("inside", True) and not c.get("riskExcluded", False) and c.get("lsi") is not None
+    ]
     sorted_cells = sorted(active_cells, key=lambda c: c["lsi"], reverse=True)[:6]
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     short_name = name.split(",")[0].strip() or "Study Area"
@@ -481,15 +499,32 @@ def inspect_point(lat, lng, dem_grid, study_area_name):
     )
     nearest_dist, nearest = with_dist[0]
 
+    if nearest.get("riskExcluded") or (nearest.get("elev") is not None and float(nearest["elev"]) <= 5.0):
+        return {
+            "lat": round(lat, 5),
+            "lng": round(lng, 5),
+            "nearestNode": f"R{nearest['row'] + 1}·C{nearest['col'] + 1}",
+            "studyAreaName": study_area_name,
+            "lsi": None,
+            "riskClass": "No Risk",
+            "riskExcluded": True,
+            "excludedReason": nearest.get("excludedReason") or "Sea / Ocean or Elevation <= 5m",
+            "color": "#64748b",
+            "elev": int(nearest.get("elev") or 0),
+            "slope": round(float(nearest.get("slope") or 0.0), 1),
+        }
+
     if nearest_dist < 1e-6:
         local_lsi = round(nearest["lsi"], 2)
         local_slope = round(nearest["slope"], 1)
         local_elev = int(nearest["elev"])
     else:
-        k_neighbors = with_dist[:4]
+        k_neighbors = [(d, c) for d, c in with_dist if not c.get("riskExcluded") and c.get("lsi") is not None][:4]
+        if not k_neighbors:
+            k_neighbors = with_dist[:4]
         weights = [1.0 / max(d * d, 1e-10) for d, _ in k_neighbors]
         w_sum = sum(weights)
-        local_lsi = round(sum(w * c["lsi"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum, 2)
+        local_lsi = round(sum(w * (c.get("lsi") or 1.0) for w, (_, c) in zip(weights, k_neighbors)) / w_sum, 2)
         local_slope = round(sum(w * c["slope"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum, 1)
         local_elev = max(0, round(sum(w * c["elev"] for w, (_, c) in zip(weights, k_neighbors)) / w_sum))
 

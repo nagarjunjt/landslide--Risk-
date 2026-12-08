@@ -33,8 +33,12 @@ def classify_hazard_score(score: float, thresholds: dict[str, float]) -> str:
 def compute_static_susceptibility_score(cell: dict[str, Any]) -> Optional[float]:
     """
     Extract authoritative Stage A Weighted Overlay susceptibility S(x) in [0.0, 1.0].
-    Returns None if the cell was marked incomplete due to missing criteria.
+    Returns None if the cell is excluded (sea/ocean or elev <= 5m) or marked incomplete.
     """
+    if cell.get("riskExcluded"):
+        return None
+    if cell.get("elev") is not None and float(cell["elev"]) <= 5.0:
+        return None
     if cell.get("incomplete"):
         return None
     if cell.get("susceptibilityScore") is not None:

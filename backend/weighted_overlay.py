@@ -129,9 +129,31 @@ def run_weighted_overlay(
 
     complete_count = 0
     incomplete_count = 0
+    excluded_count = 0
     cell_scores: list[float] = []
 
     for cell in cells:
+        elev_val = cell.get("elev")
+        if cell.get("riskExcluded") or (elev_val is not None and float(elev_val) <= 5.0):
+            excluded_count += 1
+            reason = cell.get("excludedReason") or (
+                "Sea / Ocean (elev <= 0m)" if (elev_val is not None and float(elev_val) <= 0.0) else "Elevation <= 5m (No Risk)"
+            )
+            cell["riskExcluded"] = True
+            cell["excludedReason"] = reason
+            cell["isSeaOrOcean"] = bool(elev_val is not None and float(elev_val) <= 0.0)
+            cell["standardizedCriteria"] = {}
+            cell["missingCriteria"] = []
+            cell["incomplete"] = False
+            cell["susceptibilityScore"] = None
+            cell["lsi"] = None
+            cell["riskClass"] = "No Risk"
+            cell["color"] = None
+            cell["factors"] = {}
+            continue
+
+        cell["riskExcluded"] = False
+        cell["excludedReason"] = None
         std_criteria = {
             "slope": standardize_slope(cell.get("slope")),
             "elevation": standardize_elevation(cell.get("elev"), min_elev, max_elev),
@@ -185,6 +207,7 @@ def run_weighted_overlay(
         "calibrated": False,
         "completeCells": complete_count,
         "incompleteCells": incomplete_count,
+        "excludedCells": excluded_count,
         "meanSusceptibility": mean_s,
         "maxSusceptibility": max_s,
     }

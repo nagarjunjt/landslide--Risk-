@@ -955,7 +955,9 @@ export default function Explorer3DView({
                 <div className="flex justify-between">
                   <span className="text-slate-400">AHP Weighted Overlay</span>
                   <span className="font-mono text-slate-200">
-                    {selectedStaticCell.susceptibilityScore != null
+                    {selectedStaticCell.riskExcluded
+                      ? `No Risk (${selectedStaticCell.excludedReason || 'Sea / ≤5m'})`
+                      : selectedStaticCell.susceptibilityScore != null
                       ? `${selectedStaticCell.susceptibilityScore.toFixed(3)} (${selectedStaticCell.susceptibilityClass || selectedStaticCell.riskClass})`
                       : selectedStaticCell.incomplete
                       ? 'Incomplete'

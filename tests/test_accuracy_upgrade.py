@@ -195,6 +195,39 @@ class AccuracyUpgradeTests(unittest.TestCase):
             self.assertEqual(len(db.list_snapshots(50)), snaps_before)
             self.assertEqual(find_legacy_study_areas(db), [])
 
+    def test_slope_aspect_and_5m_sea_exclusion(self):
+        from backend.dynamic_risk_engine import compute_static_susceptibility_score
+        from backend.weighted_overlay import run_weighted_overlay
+
+        geojson = {"type": "Polygon", "coordinates": [[[75.5, 12.2], [75.9, 12.2], [75.9, 12.6], [75.5, 12.6], [75.5, 12.2]]]}
+        bbox = {"minLat": 12.2, "maxLat": 12.6, "minLng": 75.5, "maxLng": 75.9}
+        cells, _, _, d_lat, d_lng = build_grid_cells(geojson, bbox, grid_size=5)
+        # First two rows <= 5m (0m sea & 4m coastal), remaining rows > 5m hill
+        elevs = [0 if i < 5 else (4 if i < 10 else 250 + i * 25) for i in range(25)]
+        cells, dem_stats = populate_dem_slopes(cells, elevs, [12.4, 75.7], d_lat, d_lng, grid_size=5)
+
+        # Flat/sea cells (row 0) have < 1.0 deg slope (no artificial 1.5 deg floor) and riskExcluded=True
+        self.assertLess(cells[0]["slope"], 1.0)
+        self.assertTrue(cells[0]["isSeaOrOcean"])
+        self.assertTrue(cells[0]["riskExcluded"])
+        self.assertTrue(cells[6]["riskExcluded"])  # 4m coastal <= 5m
+        self.assertFalse(cells[20]["riskExcluded"])  # > 5m
+
+        weights = {"slope": 0.4, "elevation": 0.2, "drainage": 0.2, "lulc_proxy": 0.1, "geology_proxy": 0.1}
+        wo = run_weighted_overlay(cells, dem_stats, weights)
+        self.assertEqual(wo["excludedCells"], 10)
+        self.assertEqual(wo["completeCells"], 15)
+        self.assertIsNone(cells[0]["susceptibilityScore"])
+        self.assertEqual(cells[0]["riskClass"], "No Risk")
+        self.assertIsNone(compute_static_susceptibility_score(cells[0]))
+        self.assertIsNotNone(cells[20]["susceptibilityScore"])
+        self.assertIsNotNone(compute_static_susceptibility_score(cells[20]))
+
+        area_obj = {"id": "coast-hill", "name": "Coastal Hill", "geojson": geojson, "bbox": bbox, "demGrid": cells}
+        areas = compute_risk_zone_areas(area_obj, None, mode="static")
+        self.assertTrue(areas["reconciled"])
+        self.assertGreater(areas["unclassifiedAreaKm2"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

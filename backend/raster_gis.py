@@ -151,14 +151,14 @@ def compute_terrain_derivatives(
         py = float(dz_dy[r, c])
         grad = math.hypot(px, py)
 
-        slope_deg = round(min(48.5, max(1.5, math.degrees(math.atan(grad * micro_slope_gain)))), 1)
+        slope_deg = round(min(48.5, max(0.0, math.degrees(math.atan(grad * micro_slope_gain)))), 1)
         raw_slope_deg = round(math.degrees(math.atan(grad)), 2)
 
-        # Aspect (0=North, 90=East, 180=South, 270=West)
+        # Downhill aspect (0=North, 90=East, 180=South, 270=West); +y is North, +x is East
         if grad < 1e-9:
             aspect_deg = 0.0
         else:
-            aspect_rad = math.atan2(px, -py)
+            aspect_rad = math.atan2(-px, -py)
             aspect_deg = round((math.degrees(aspect_rad) + 360.0) % 360.0, 1)
 
         # Plan & profile curvature (Zevenbergen & Thorne, 1987)
@@ -197,6 +197,19 @@ def compute_terrain_derivatives(
         cell["relativeReliefM"] = rel_relief
         cell["twi"] = twi
         cell["convergence"] = convergence
+
+        if z <= 0.0:
+            cell["isSeaOrOcean"] = True
+            cell["riskExcluded"] = True
+            cell["excludedReason"] = "Sea / Ocean (elev <= 0m)"
+        elif z <= 5.0:
+            cell["isSeaOrOcean"] = False
+            cell["riskExcluded"] = True
+            cell["excludedReason"] = "Elevation <= 5m (No Risk)"
+        else:
+            cell["isSeaOrOcean"] = False
+            cell["riskExcluded"] = False
+            cell["excludedReason"] = None
 
     active = [c for c in cells if c.get("inside", True)] or cells
     elevs_a = [c["elev"] for c in active]
@@ -277,7 +290,9 @@ def compute_risk_zone_areas(
 
         covered_geoms.append(clipped)
 
-        if mode == "dynamic":
+        if cell.get("riskExcluded") or (cell.get("elev") is not None and float(cell["elev"]) <= 5.0):
+            cls = "Unclassified"
+        elif mode == "dynamic":
             dcell = dyn_map.get(cell["id"])
             if dcell and dcell.get("riskClass") in zones:
                 cls = dcell["riskClass"]
@@ -364,6 +379,8 @@ def generate_risk_zone_polygons_geojson(
         if clipped.is_empty:
             continue
 
+        if cell.get("riskExcluded") or (cell.get("elev") is not None and float(cell["elev"]) <= 5.0):
+            continue
         if mode == "dynamic":
             dcell = dyn_map.get(cell["id"])
             if dcell and dcell.get("riskClass") in geoms_by_class:
