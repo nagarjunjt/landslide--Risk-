@@ -83,7 +83,16 @@ export default function Explorer3DView({
   const [selectedCell, setSelectedCell] = useState(null);
   const [highlightedCellIds, setHighlightedCellIds] = useState([]);
   const [flyToTarget, setFlyToTarget] = useState(null);
+  const [autoOrbit, setAutoOrbit] = useState(false);
+  const [cameraCommand, setCameraCommand] = useState(null);
   const [terrainStatus, setTerrainStatus] = useState({ mode: 'ellipsoid', label: 'Ellipsoid' });
+
+  const sendCameraCommand = (action) => {
+    if (action !== 'zoomIn' && action !== 'zoomOut') {
+      setAutoOrbit(false);
+    }
+    setCameraCommand({ action, seq: Date.now() });
+  };
 
   // Assistant Drawer & Panel Tabs
   const [assistantOpen, setAssistantOpen] = useState(false);
@@ -812,6 +821,9 @@ export default function Explorer3DView({
               selectedCellId={selectedCell?.cellId ?? null}
               highlightedCellIds={highlightedCellIds}
               flyToTarget={flyToTarget}
+              autoOrbit={autoOrbit}
+              onAutoOrbitChange={setAutoOrbit}
+              cameraCommand={cameraCommand}
               onSelectCell={setSelectedCell}
               onTerrainStatus={setTerrainStatus}
             />
@@ -855,6 +867,18 @@ export default function Explorer3DView({
                 title="Simulate illustrative D8 downslope landslide runout paths & potential road/settlement impact"
               >
                 {showRunoutSim ? 'Hide Slide Sim' : 'Simulate Slide Path'}
+              </button>
+              <button
+                onClick={() => setAutoOrbit((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded border text-[11px] font-bold transition cursor-pointer ${
+                  autoOrbit
+                    ? 'bg-emerald-600 border-emerald-400 text-white shadow'
+                    : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-emerald-300'
+                }`}
+                title="Auto-rotate 360° around the 3D terrain"
+              >
+                <ArrowsClockwise size={13} className={autoOrbit ? 'animate-spin' : ''} />
+                <span>{autoOrbit ? 'Stop 3D Rotate' : '3D Rotate'}</span>
               </button>
               <div className="hidden md:flex items-center bg-slate-900/90 border border-slate-700 rounded p-0.5 gap-0.5">
                 {[
@@ -1019,6 +1043,74 @@ export default function Explorer3DView({
               </div>
             )}
           </div>
+
+          {/* 3D Orbit, Rotate, Tilt & Zoom Control Pod */}
+          {!compareMode && (
+            <div className="absolute bottom-3 right-3 z-20 flex items-center gap-1 bg-slate-900/90 backdrop-blur-sm border border-slate-700 rounded-lg px-2 py-1.5 shadow-xl text-[11px] font-semibold">
+              <button
+                onClick={() => sendCameraCommand('rotateLeft')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Rotate 3D view left (25°)"
+              >
+                ↺
+              </button>
+              <button
+                onClick={() => setAutoOrbit((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded cursor-pointer ${
+                  autoOrbit ? 'bg-emerald-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-emerald-300'
+                }`}
+                title="Toggle smooth 360° 3D orbit rotation"
+              >
+                {autoOrbit ? <Pause size={12} /> : <Play size={12} />}
+                <span>Orbit</span>
+              </button>
+              <button
+                onClick={() => sendCameraCommand('rotateRight')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Rotate 3D view right (25°)"
+              >
+                ↻
+              </button>
+              <span className="h-4 w-px bg-slate-700 mx-0.5" />
+              <button
+                onClick={() => sendCameraCommand('tilt3D')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-cyan-700/80 hover:bg-cyan-600 text-white cursor-pointer"
+                title="Oblique 3D mountain flyover angle"
+              >
+                <Cube size={12} />
+                <span>3D</span>
+              </button>
+              <button
+                onClick={() => sendCameraCommand('topDown')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Top-down overhead angle"
+              >
+                Top
+              </button>
+              <button
+                onClick={() => sendCameraCommand('resetNorth')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Reset heading to North"
+              >
+                N
+              </button>
+              <span className="h-4 w-px bg-slate-700 mx-0.5" />
+              <button
+                onClick={() => sendCameraCommand('zoomIn')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Zoom in"
+              >
+                +
+              </button>
+              <button
+                onClick={() => sendCameraCommand('zoomOut')}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                title="Zoom out"
+              >
+                −
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Contextual Information & Scientific Analysis Panel */}

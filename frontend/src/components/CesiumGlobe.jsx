@@ -61,6 +61,9 @@ export default function CesiumGlobe({
   selectedCellId = null,
   highlightedCellIds = [],
   flyToTarget = null, // { lat, lng, heightMeters, seq }
+  autoOrbit = false,
+  onAutoOrbitChange = null,
+  cameraCommand = null, // { action, seq }
   syncedCamera = null,
   onCameraChange = null,
   onSelectCell = null,
@@ -78,11 +81,15 @@ export default function CesiumGlobe({
   const onSelectCellRef = useRef(onSelectCell);
   const onTerrainStatusRef = useRef(onTerrainStatus);
   const onCameraChangeRef = useRef(onCameraChange);
+  const onAutoOrbitChangeRef = useRef(onAutoOrbitChange);
+  const autoOrbitRef = useRef(autoOrbit);
 
   studyAreaRef.current = studyArea;
   onSelectCellRef.current = onSelectCell;
   onTerrainStatusRef.current = onTerrainStatus;
   onCameraChangeRef.current = onCameraChange;
+  onAutoOrbitChangeRef.current = onAutoOrbitChange;
+  autoOrbitRef.current = autoOrbit;
 
   // 1. Initialize Cesium Viewer ONCE with natural satellite base imagery & terrain lighting
   useEffect(() => {
@@ -108,30 +115,46 @@ export default function CesiumGlobe({
       shadows: false,
     });
 
-    // Natural satellite terrain imagery base layer
+    // Google Earth high-resolution satellite base layer (CORS-enabled)
     const satProvider = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-      credit: new Cesium.Credit('Esri World Imagery'),
-      maximumLevel: 16,
+      url: 'https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+      subdomains: ['0', '1', '2', '3'],
+      credit: new Cesium.Credit('Google Earth Satellite'),
+      maximumLevel: 20,
     });
     satProvider.errorEvent.addEventListener(() => {
       // Non-fatal tile fetch error
     });
     viewer.imageryLayers.addImageryProvider(satProvider);
 
-    // GIS reference roads, rivers & place labels (Esri World Topo Map, CORS-safe, watermark-free)
+    // Google Earth transparent roads, highways, rivers & place labels overlay
     const labelsProvider = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
-      credit: new Cesium.Credit('Esri World Topographic Map'),
-      maximumLevel: 15,
+      url: 'https://mt{s}.google.com/vt/lyrs=h&x={x}&y={y}&z={z}',
+      subdomains: ['0', '1', '2', '3'],
+      credit: new Cesium.Credit('Google Maps Roads & Labels'),
+      maximumLevel: 20,
     });
     labelsProvider.errorEvent.addEventListener(() => {
       // Non-fatal tile fetch error
     });
     const labelsLayer = viewer.imageryLayers.addImageryProvider(labelsProvider);
-    labelsLayer.alpha = 0.50;
+    labelsLayer.alpha = 0.92;
     labelsLayer.show = showReferenceLayer;
     refLayersRef.current = { roads: null, labels: labelsLayer };
+
+    // Optional Google Photorealistic 3D Tiles when VITE_GOOGLE_MAPS_API_KEY is configured
+    const googleMapsKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY?.trim();
+    if (googleMapsKey && typeof Cesium.createGooglePhotorealistic3DTileset === 'function') {
+      Cesium.createGooglePhotorealistic3DTileset({ key: googleMapsKey })
+        .then((tileset) => {
+          if (!viewer.isDestroyed()) {
+            viewer.scene.primitives.add(tileset);
+          }
+        })
+        .catch(() => {
+          // Keep Google Satellite + Terrarium 3D DEM terrain active
+        });
+    }
 
     viewer.scene.globe.depthTestAgainstTerrain = true;
     viewer.scene.globe.enableLighting = true;
@@ -162,6 +185,14 @@ export default function CesiumGlobe({
 
     // Terrain-picking click handler for cell inspection
     const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+    const stopOrbitOnInteract = () => {
+      if (autoOrbitRef.current) {
+        onAutoOrbitChangeRef.current?.(false);
+      }
+    };
+    handler.setInputAction(stopOrbitOnInteract, Cesium.ScreenSpaceEventType.LEFT_DOWN);
+    handler.setInputAction(stopOrbitOnInteract, Cesium.ScreenSpaceEventType.RIGHT_DOWN);
+    handler.setInputAction(stopOrbitOnInteract, Cesium.ScreenSpaceEventType.MIDDLE_DOWN);
     handler.setInputAction(async (movement) => {
       const area = studyAreaRef.current;
       if (!area?.demGrid) return;
@@ -655,6 +686,101 @@ export default function CesiumGlobe({
       duration: 1.1,
     });
   }, [studyArea?.id]);
+
+  // 6. Smooth 360° 3D Orbit around viewport center or study area centroid
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed() || !autoOrbit) return;
+
+    const getTarget = () => {
+      const canvas = viewer.scene.canvas;
+      const centerPx = new Cesium.Cartesian2(canvas.clientWidth / 2, canvas.clientHeight / 2);
+      const ray = viewer.camera.getPickRay(centerPx);
+      let target = ray ? viewer.scene.globe.pick(ray, viewer.scene) : null;
+      if (!target) {
+        target = viewer.camera.pickEllipsoid(centerPx, viewer.scene.globe.ellipsoid);
+      }
+      if (!target && studyAreaRef.current?.centroid) {
+        const [lat, lng] = studyAreaRef.current.centroid;
+        target = Cesium.Cartesian3.fromDegrees(lng, lat, 500);
+      }
+      return target;
+    };
+
+    let rafId = null;
+    let lastTs = performance.now();
+    const speedRadPerSec = Cesium.Math.toRadians(12);
+
+    const step = (now) => {
+      if (viewer.isDestroyed()) return;
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      const target = getTarget();
+      if (target) {
+        const range = Math.max(1500, Math.min(5000000, Cesium.Cartesian3.distance(viewer.camera.positionWC, target)));
+        const pitch = Math.max(Cesium.Math.toRadians(-85), Math.min(Cesium.Math.toRadians(-10), viewer.camera.pitch));
+        const nextHeading = viewer.camera.heading + speedRadPerSec * dt;
+        viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(nextHeading, pitch, range));
+        viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => {
+      if (rafId != null) cancelAnimationFrame(rafId);
+    };
+  }, [autoOrbit]);
+
+  // 7. Interactive 3D camera commands (rotate left/right, 3D oblique tilt, top-down, reset north, zoom)
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || viewer.isDestroyed() || !cameraCommand?.action) return;
+
+    const canvas = viewer.scene.canvas;
+    const centerPx = new Cesium.Cartesian2(canvas.clientWidth / 2, canvas.clientHeight / 2);
+    const ray = viewer.camera.getPickRay(centerPx);
+    let target = ray ? viewer.scene.globe.pick(ray, viewer.scene) : null;
+    if (!target) {
+      target = viewer.camera.pickEllipsoid(centerPx, viewer.scene.globe.ellipsoid);
+    }
+    if (!target && studyAreaRef.current?.centroid) {
+      const [lat, lng] = studyAreaRef.current.centroid;
+      target = Cesium.Cartesian3.fromDegrees(lng, lat, 500);
+    }
+
+    const { action } = cameraCommand;
+    if (action === 'tilt3D') {
+      const view = computeObliqueStudyAreaView(studyAreaRef.current);
+      if (view) {
+        viewer.camera.flyTo({ destination: view.destination, orientation: view.orientation, duration: 0.9 });
+      }
+      return;
+    }
+
+    if (!target) return;
+    const range = Math.max(1500, Math.min(5000000, Cesium.Cartesian3.distance(viewer.camera.positionWC, target)));
+    const curHeading = viewer.camera.heading;
+    const curPitch = viewer.camera.pitch;
+
+    if (action === 'rotateLeft') {
+      viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(curHeading - Cesium.Math.toRadians(25), curPitch, range));
+      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    } else if (action === 'rotateRight') {
+      viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(curHeading + Cesium.Math.toRadians(25), curPitch, range));
+      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    } else if (action === 'topDown') {
+      viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-88), range));
+      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    } else if (action === 'resetNorth') {
+      viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(0, curPitch, range));
+      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    } else if (action === 'zoomIn') {
+      viewer.camera.zoomIn(Math.max(600, range * 0.25));
+    } else if (action === 'zoomOut') {
+      viewer.camera.zoomOut(Math.max(600, range * 0.30));
+    }
+  }, [cameraCommand]);
 
   return <div ref={containerRef} className="w-full h-full min-h-[460px]" />;
 }
