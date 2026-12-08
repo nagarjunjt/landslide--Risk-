@@ -1252,8 +1252,14 @@ export default function Explorer3DView({
                               <div className="flex justify-between">
                                 <span className="text-slate-400">High/VH Roads</span>
                                 <span className="font-mono font-bold text-orange-300">
-                                  {activeExp.highAndVeryHighRoadKm} / {activeExp.totalRoadKm} km
-                                  {baseExp ? ` (was ${baseExp.highAndVeryHighRoadKm})` : ''}
+                                  {activeExp.highAndVeryHighRoadCount ?? 0} / {activeExp.totalRoadCount ?? 0} ({activeExp.highAndVeryHighRoadKm} km)
+                                  {baseExp ? ` (was ${baseExp.highAndVeryHighRoadCount ?? 0})` : ''}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">All Roads at Risk (Mod+)</span>
+                                <span className="font-mono font-bold text-amber-200">
+                                  {activeExp.atRiskRoadCount ?? 0} / {activeExp.totalRoadCount ?? 0} roads ({activeExp.totalRoadKm} km total)
                                 </span>
                               </div>
                               <div className="flex justify-between">
@@ -1268,9 +1274,20 @@ export default function Explorer3DView({
                                   {activeExp.highAndVeryHighFacilities} / {activeExp.totalFacilities}
                                 </span>
                               </div>
+                              {activeExp.exposedRoads?.length > 0 && (
+                                <div className="text-[10px] text-slate-300 pt-1 border-t border-slate-800 space-y-0.5">
+                                  <div className="font-semibold text-slate-200">Roads at Risk:</div>
+                                  {activeExp.exposedRoads.slice(0, 5).map((rd, idx) => (
+                                    <div key={`${rd.name}-${idx}`} className="flex justify-between font-mono text-[10px]">
+                                      <span className="truncate pr-2">{rd.name}</span>
+                                      <span className="text-orange-300 shrink-0">{rd.riskClass} · {rd.exposedKm}km</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                               {activeExp.exposedSettlementNames?.length > 0 && (
                                 <div className="text-[10px] text-slate-300 pt-1 border-t border-slate-800">
-                                  <strong>Exposed:</strong> {activeExp.exposedSettlementNames.slice(0, 5).join(', ')}
+                                  <strong>Settlements:</strong> {activeExp.exposedSettlementNames.slice(0, 5).join(', ')}
                                 </div>
                               )}
                             </>

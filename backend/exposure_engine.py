@@ -58,11 +58,11 @@ def fetch_osm_exposure(bbox: dict[str, float], timeout_sec: float = 6.0) -> tupl
         }
 
     query = (
-        f'[out:json][timeout:6];('
+        f'[out:json][timeout:8];('
         f'node["place"~"city|town|village|hamlet"]({min_lat},{min_lng},{max_lat},{max_lng});'
-        f'way["highway"~"trunk|primary|secondary|tertiary"]({min_lat},{min_lng},{max_lat},{max_lng});'
+        f'way["highway"~"motorway|trunk|primary|secondary|tertiary|unclassified|residential|road"]({min_lat},{min_lng},{max_lat},{max_lng});'
         f'node["amenity"~"hospital|clinic|school"]({min_lat},{min_lng},{max_lat},{max_lng});'
-        f');out geom qt 250;'
+        f');out geom qt 600;'
     )
     payload = urllib.parse.urlencode({"data": query}).encode("utf-8")
 
@@ -189,12 +189,16 @@ def compute_exposure_summary(
             "source": source_label,
             "mode": mode,
             "statusMessage": "Exposure data unavailable — Overpass API unreachable and no local exposure GeoJSON uploaded.",
+            "totalRoadCount": 0,
+            "highAndVeryHighRoadCount": 0,
+            "atRiskRoadCount": 0,
             "totalRoadKm": 0.0,
             "highAndVeryHighRoadKm": 0.0,
             "totalSettlements": 0,
             "highAndVeryHighSettlements": 0,
             "totalFacilities": 0,
             "highAndVeryHighFacilities": 0,
+            "exposedRoads": [],
             "exposedSettlementNames": [],
             "exposedFacilityNames": [],
             "byRiskZone": {},
@@ -211,20 +215,26 @@ def compute_exposure_summary(
             zone_geoms[cls] = g
 
     by_zone = {
-        cls: {"roadKm": 0.0, "settlementCount": 0, "facilityCount": 0}
+        cls: {"roadKm": 0.0, "roadCount": 0, "settlementCount": 0, "facilityCount": 0}
         for cls in RISK_CLASSES_ORDER
         if cls != "Unclassified"
     }
 
     total_road_km = 0.0
+    total_road_count = 0
+    high_road_count = 0
+    at_risk_road_count = 0
     total_settlements = 0
     total_facilities = 0
+    exposed_roads: list[dict[str, Any]] = []
     high_settlement_names: list[str] = []
     high_facility_names: list[str] = []
+    risk_rank = {"Very High": 4, "High": 3, "Moderate": 2, "Low": 1, "Very Low": 0}
 
     for item in features:
         cat = item.get("category")
         name = str(item.get("name") or "Unnamed")
+        subtype = str(item.get("subtype") or cat or "")
         try:
             g = shape(item["geometry"])
             if not g.is_valid:
@@ -235,13 +245,40 @@ def compute_exposure_summary(
             continue
 
         if cat == "road" and isinstance(g, (LineString, MultiLineString)):
+            total_road_count += 1
             total_road_km += _line_length_km_wgs84(g)
+            best_cls = None
+            best_rank = -1
+            exposed_high_km = 0.0
+            exposed_mod_km = 0.0
+
             for cls, zgeom in zone_geoms.items():
                 if cls not in by_zone:
                     continue
                 inter = g.intersection(zgeom)
                 if not inter.is_empty:
-                    by_zone[cls]["roadKm"] += _line_length_km_wgs84(inter)
+                    km = _line_length_km_wgs84(inter)
+                    if km > 0.0:
+                        by_zone[cls]["roadKm"] += km
+                        by_zone[cls]["roadCount"] += 1
+                        if cls in ("High", "Very High"):
+                            exposed_high_km += km
+                        elif cls == "Moderate":
+                            exposed_mod_km += km
+                        if risk_rank.get(cls, -1) > best_rank:
+                            best_rank = risk_rank.get(cls, -1)
+                            best_cls = cls
+
+            if best_cls in ("High", "Very High"):
+                high_road_count += 1
+            if best_cls in ("Moderate", "High", "Very High"):
+                at_risk_road_count += 1
+                exposed_roads.append({
+                    "name": name,
+                    "subtype": subtype,
+                    "riskClass": best_cls,
+                    "exposedKm": round(exposed_high_km if exposed_high_km > 0 else exposed_mod_km, 2),
+                })
         elif cat in ("settlement", "facility"):
             if cat == "settlement":
                 total_settlements += 1
@@ -270,17 +307,23 @@ def compute_exposure_summary(
     high_settlements = by_zone["High"]["settlementCount"] + by_zone["Very High"]["settlementCount"]
     high_facilities = by_zone["High"]["facilityCount"] + by_zone["Very High"]["facilityCount"]
 
+    exposed_roads.sort(key=lambda r: (risk_rank.get(r["riskClass"], 0), r["exposedKm"]), reverse=True)
+
     return {
         "available": True,
         "source": source_label,
         "mode": mode,
-        "statusMessage": f"Intersected {len(features)} real infrastructure features against {mode} risk-zone polygons.",
+        "statusMessage": f"Intersected {len(features)} real infrastructure features ({total_road_count} roads) against {mode} risk-zone polygons.",
+        "totalRoadCount": total_road_count,
+        "highAndVeryHighRoadCount": high_road_count,
+        "atRiskRoadCount": at_risk_road_count,
         "totalRoadKm": round(total_road_km, 2),
         "highAndVeryHighRoadKm": high_road_km,
         "totalSettlements": total_settlements,
         "highAndVeryHighSettlements": high_settlements,
         "totalFacilities": total_facilities,
         "highAndVeryHighFacilities": high_facilities,
+        "exposedRoads": exposed_roads[:25],
         "exposedSettlementNames": high_settlement_names,
         "exposedFacilityNames": high_facility_names,
         "byRiskZone": by_zone,

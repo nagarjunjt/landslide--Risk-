@@ -265,7 +265,9 @@ class AccuracyUpgradeTests(unittest.TestCase):
             self.assertEqual(r_up.status_code, 200)
             up = r_up.json()
             self.assertTrue(up["available"])
+            self.assertEqual(up["totalRoadCount"], 1)
             self.assertGreater(up["totalRoadKm"], 15.0)
+            self.assertIn("exposedRoads", up)
             self.assertEqual(up["totalSettlements"], 1)
             self.assertEqual(up["totalFacilities"], 1)
 
