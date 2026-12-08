@@ -110,21 +110,24 @@ export default function CesiumGlobe({
     const satProvider = new Cesium.UrlTemplateImageryProvider({
       url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       credit: new Cesium.Credit('Esri World Imagery'),
-      maximumLevel: 18,
+      maximumLevel: 16,
     });
     satProvider.errorEvent.addEventListener(() => {
       // Non-fatal tile fetch error
     });
     viewer.imageryLayers.addImageryProvider(satProvider);
 
-    // GIS reference roads, rivers & place labels (OpenStreetMap, watermark-free, kept above risk overlay)
+    // GIS reference roads, rivers & place labels (Esri World Topo Map, CORS-safe, watermark-free)
     const labelsProvider = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-      credit: new Cesium.Credit('OpenStreetMap contributors'),
-      maximumLevel: 18,
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+      credit: new Cesium.Credit('Esri World Topographic Map'),
+      maximumLevel: 15,
+    });
+    labelsProvider.errorEvent.addEventListener(() => {
+      // Non-fatal tile fetch error
     });
     const labelsLayer = viewer.imageryLayers.addImageryProvider(labelsProvider);
-    labelsLayer.alpha = 0.34;
+    labelsLayer.alpha = 0.32;
     labelsLayer.show = showReferenceLayer;
     refLayersRef.current = { roads: null, labels: labelsLayer };
 
