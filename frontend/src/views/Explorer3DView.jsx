@@ -84,8 +84,9 @@ export default function Explorer3DView({
   const [flyToTarget, setFlyToTarget] = useState(null);
   const [terrainStatus, setTerrainStatus] = useState({ mode: 'ellipsoid', label: 'Ellipsoid' });
 
-  // Assistant Drawer
-  const [assistantOpen, setAssistantOpen] = useState(true);
+  // Assistant Drawer & Panel Tabs
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [scenarioOpen, setScenarioOpen] = useState(false);
   const [panelTab, setPanelTab] = useState('inspector'); // 'inspector' | 'areas' | 'quality'
   const [accuracyReport, setAccuracyReport] = useState(null);
   const [riskZonePolygons, setRiskZonePolygons] = useState(null);
@@ -478,8 +479,25 @@ export default function Explorer3DView({
             </div>
           </div>
 
-          {/* Scenario Status + Apply / Reset */}
+          {/* Scenario Status + What-If Toggle */}
           <div className="flex flex-wrap items-center gap-2">
+            {activeSnapshot && (
+              <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px] font-mono text-slate-200">
+                <span className="text-slate-400">H:</span>
+                <strong>{activeSnapshot.hazardScore.toFixed(2)}</strong>
+                <span className="text-cyan-300">({activeSnapshot.riskClass})</span>
+              </span>
+            )}
+            <button
+              onClick={() => setScenarioOpen((v) => !v)}
+              className={`px-2.5 py-1 rounded text-[11px] font-bold border transition cursor-pointer ${
+                scenarioOpen || scenarioResult || scenarioDirty
+                  ? 'bg-amber-950/60 text-amber-200 border-amber-700/70'
+                  : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+              }`}
+            >
+              {scenarioOpen ? 'Hide Scenario' : 'What-If Scenario'}
+            </button>
             <span
               className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
                 scenarioDirty
@@ -507,7 +525,8 @@ export default function Explorer3DView({
           </div>
         </div>
 
-        {/* Second row: Rainfall & Soil Sliders + Hypothetical Presets */}
+        {/* Second row: Rainfall & Soil Sliders + Hypothetical Presets (Collapsible) */}
+        {(scenarioOpen || scenarioDirty || scenarioResult) && (
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1.5 border-t border-slate-800/80">
           <div className="flex flex-wrap items-center gap-4">
             <div className="flex items-center gap-2">
@@ -573,6 +592,7 @@ export default function Explorer3DView({
             ))}
           </div>
         </div>
+        )}
 
         {scenarioResult && (
           <div className="px-2.5 py-1.5 rounded bg-amber-950/40 border border-amber-700/50 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
@@ -588,12 +608,12 @@ export default function Explorer3DView({
       </div>
 
       {/* 3. MAIN WORKSPACE: 3D MAP + CONTEXTUAL INSPECTOR + COLLAPSIBLE AI ASSISTANT */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 flex-1 min-h-[540px]">
+      <div className="grid grid-cols-1 xl:grid-cols-12 flex-1 min-h-[580px]">
         {/* Map Canvas Area */}
         <div
           className={`${
             assistantOpen ? 'xl:col-span-6' : 'xl:col-span-9'
-          } relative bg-[#0b1117] border-b xl:border-b-0 xl:border-r border-slate-800 min-h-[520px] flex`}
+          } relative bg-[#0b1117] border-b xl:border-b-0 xl:border-r border-slate-800 min-h-[580px] lg:h-[68vh] flex`}
         >
           {compareMode && scenarioResult ? (
             <div className="grid grid-cols-1 md:grid-cols-2 w-full h-full">
@@ -707,6 +727,26 @@ export default function Explorer3DView({
               >
                 Peak Risk Cell
               </button>
+              <div className="hidden md:flex items-center bg-slate-900/90 border border-slate-700 rounded p-0.5 gap-0.5">
+                {[
+                  ['dynamic', 'Dynamic'],
+                  ['static', 'Static AHP'],
+                  ['rainfall', 'Rain'],
+                  ['soil', 'Soil'],
+                ].map(([mid, mlabel]) => (
+                  <button
+                    key={mid}
+                    onClick={() => setLayerMode(mid)}
+                    className={`px-2 py-1 rounded text-[10px] font-bold transition cursor-pointer ${
+                      layerMode === mid
+                        ? 'bg-cyan-600 text-white'
+                        : 'text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {mlabel}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {layerMenuOpen && (

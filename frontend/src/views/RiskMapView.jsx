@@ -38,6 +38,7 @@ export default function RiskMapView({
   onFinishDraw,
   onSelectPreset,
   onRefreshDynamic,
+  onOpen3D,
   onNotify,
 }) {
   const [inspected, setInspected] = useState(null);
@@ -109,6 +110,14 @@ export default function RiskMapView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpen3D && (
+              <button
+                onClick={onOpen3D}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0f1f1c] hover:bg-emerald-900 text-emerald-300 text-xs font-bold transition cursor-pointer"
+              >
+                3D Terrain
+              </button>
+            )}
             <button
               onClick={handleRefresh}
               disabled={refreshing}

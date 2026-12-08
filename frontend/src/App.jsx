@@ -49,8 +49,8 @@ export default function App() {
     areaByClass: {},
     cellCountByClass: {},
     factorAvgPct: {},
-    hitRatePct: 82.4,
-    rocAuc: 0.84,
+    hitRatePct: null,
+    rocAuc: null,
     rocCurve: [],
   });
 
@@ -403,6 +403,10 @@ export default function App() {
           onGeocode={handleGeocode}
           onSelectNominatim={handleSelectNominatim}
           onSelectPreset={(presetId) => runBackendAnalysis({ presetId })}
+          onSwitchView={(view) => {
+            if (view === '3d-explorer') setHasVisited3D(true);
+            setActiveView(view);
+          }}
         />
 
         <WarningBanner
@@ -423,7 +427,13 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+        <main
+          className={`flex-1 space-y-6 ${
+            activeView === '3d-explorer'
+              ? 'px-2 sm:px-4 py-3'
+              : 'px-4 sm:px-6 lg:px-8 py-6'
+          }`}
+        >
           <DashboardView
             visible={activeView === 'dashboard'}
             studyArea={studyArea}
@@ -483,6 +493,10 @@ export default function App() {
               notify(`Switched basemap to ${b.charAt(0).toUpperCase() + b.slice(1)}`, 'info');
             }}
             onToggleOverlay={(key, val) => setLayers((prev) => ({ ...prev, [key]: val }))}
+            onOpen3D={() => {
+              setHasVisited3D(true);
+              setActiveView('3d-explorer');
+            }}
             onChangeOpacity={(pct) => setLayers((prev) => ({ ...prev, zoneOpacity: pct / 100 }))}
             onToggleDrawMode={handleToggleDrawMode}
             onAddDrawVertex={(pt) => setDrawingVertices((prev) => [...prev, pt])}

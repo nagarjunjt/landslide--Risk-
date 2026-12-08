@@ -23,6 +23,7 @@ export default function Header({
   onGeocode,
   onSelectNominatim,
   onSelectPreset,
+  onSwitchView,
 }) {
   const meta = PAGE_META[activeView] || PAGE_META.dashboard;
   const [query, setQuery] = useState('');
@@ -79,9 +80,31 @@ export default function Header({
           </div>
         </div>
 
-        {/* Center/Right: Global Search + Study Area + Mode + Run */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div ref={searchWrapRef} className="relative hidden md:block w-72">
+        {/* Center/Right: Quick Mode Switch + Search + Study Area + Mode + Run */}
+        <div className="flex flex-wrap items-center gap-2">
+          {onSwitchView && (
+            <div className="hidden sm:flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200">
+              {[
+                ['3d-explorer', '3D Terrain'],
+                ['risk-map', '2D Risk'],
+                ['dashboard', 'Dynamic'],
+              ].map(([vid, vlabel]) => (
+                <button
+                  key={vid}
+                  onClick={() => onSwitchView(vid)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                    activeView === vid
+                      ? 'bg-[#0f1f1c] text-emerald-300 shadow-sm'
+                      : 'text-slate-600 hover:bg-slate-200/60'
+                  }`}
+                >
+                  {vlabel}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div ref={searchWrapRef} className="relative hidden md:block w-64">
             <div className="flex items-center bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 focus-within:border-emerald-500 focus-within:bg-white transition">
               <MagnifyingGlass size={15} className="text-slate-400 mr-2 shrink-0" />
               <input

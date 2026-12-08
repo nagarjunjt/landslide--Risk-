@@ -12,12 +12,12 @@ import {
 
 const NAV_GROUPS = [
   {
-    label: 'Workspace',
+    label: 'Core GIS & Hazard',
     items: [
-      { id: 'dashboard', label: 'Dashboard', icon: House },
-      { id: 'study-area', label: 'Study Area Manager', icon: MagnifyingGlass },
-      { id: 'risk-map', label: 'Full Risk Map Explorer', icon: MapTrifold },
-      { id: '3d-explorer', label: '3D Globe & AI Explorer', icon: GlobeHemisphereEast },
+      { id: '3d-explorer', label: '3D Terrain & AI', icon: GlobeHemisphereEast },
+      { id: 'risk-map', label: '2D Risk Map', icon: MapTrifold },
+      { id: 'dashboard', label: 'Dynamic Overview', icon: House },
+      { id: 'study-area', label: 'Study Areas', icon: MagnifyingGlass },
     ],
   },
   {
