@@ -36,7 +36,8 @@ const LAYER_MODES = [
 
 // Documented hypothetical sensitivity presets (not meteorological forecasts)
 const SCENARIO_PRESETS = [
-  { id: 'baseline', label: 'Current Conditions', rainDelta: 0, soilDelta: 0, windowH: 24, profile: 'uniform', desc: 'Live baseline (0 delta)' },
+  { id: 'drier', label: 'Drier (-25mm)', rainDelta: -25, soilDelta: -5, windowH: 24, profile: 'uniform', desc: '-25 mm/24h, -5% soil (hypothetical)' },
+  { id: 'baseline', label: 'Live Baseline', rainDelta: 0, soilDelta: 0, windowH: 24, profile: 'uniform', desc: 'Live baseline (0 delta)' },
   { id: 'increased', label: 'Increased (+25mm)', rainDelta: 25, soilDelta: 4, windowH: 24, profile: 'uniform', desc: '+25 mm/24h, +4% soil (hypothetical)' },
   { id: 'heavy', label: 'Heavy (+60mm)', rainDelta: 60, soilDelta: 8, windowH: 24, profile: 'peak_burst', desc: '+60 mm/24h peak burst, +8% soil (hypothetical)' },
   { id: 'extreme', label: 'Extreme (+120mm)', rainDelta: 120, soilDelta: 15, windowH: 24, profile: 'peak_burst', desc: '+120 mm/24h peak burst, +15% soil (hypothetical)' },
@@ -86,7 +87,7 @@ export default function Explorer3DView({
 
   // Assistant Drawer & Panel Tabs
   const [assistantOpen, setAssistantOpen] = useState(false);
-  const [scenarioOpen, setScenarioOpen] = useState(false);
+  const [scenarioOpen, setScenarioOpen] = useState(true);
   const [panelTab, setPanelTab] = useState('inspector'); // 'inspector' | 'areas' | 'quality'
   const [accuracyReport, setAccuracyReport] = useState(null);
   const [riskZonePolygons, setRiskZonePolygons] = useState(null);
@@ -99,6 +100,7 @@ export default function Explorer3DView({
   const [scenarioDirty, setScenarioDirty] = useState(false);
   const [scenarioResult, setScenarioResult] = useState(null);
   const [runningScenario, setRunningScenario] = useState(false);
+  const scenarioSeqRef = useRef(0);
 
   const activeSnapshot = dynamicData?.horizons?.[String(horizon)] || null;
   const currentSnapshot = dynamicData?.horizons?.['0'] || null;
@@ -224,6 +226,48 @@ export default function Explorer3DView({
       setScenarioDirty(true);
     }
   };
+
+  // Live auto-apply scenario whenever Rain Δ, Soil Δ, Window, Profile, or Horizon changes
+  useEffect(() => {
+    if (!visible || !studyArea?.id) return;
+    if (Number(rainDelta) === 0 && Number(soilDelta) === 0) {
+      scenarioSeqRef.current += 1;
+      setScenarioResult(null);
+      setScenarioDirty(false);
+      setCompareMode(false);
+      return;
+    }
+
+    setLayerMode((prev) => (prev === 'static' ? 'dynamic' : prev));
+    const seq = ++scenarioSeqRef.current;
+    const timer = setTimeout(async () => {
+      setRunningScenario(true);
+      try {
+        const res = await api.runScenario({
+          studyAreaId: studyArea.id,
+          horizonHours: horizon,
+          windowHours: Number(windowHours),
+          rainfallDeltaMm: Number(rainDelta),
+          soilMoistureDeltaPct: Number(soilDelta),
+          intensityProfile,
+        });
+        if (scenarioSeqRef.current === seq) {
+          setScenarioResult(res);
+          setScenarioDirty(false);
+        }
+      } catch (err) {
+        if (scenarioSeqRef.current === seq) {
+          onNotify(`Scenario failed: ${err.message}`, 'info');
+        }
+      } finally {
+        if (scenarioSeqRef.current === seq) {
+          setRunningScenario(false);
+        }
+      }
+    }, 220);
+
+    return () => clearTimeout(timer);
+  }, [visible, studyArea?.id, horizon, windowHours, rainDelta, soilDelta, intensityProfile]);
 
   const handleApplyScenario = async () => {
     if (!studyArea) return;
@@ -481,11 +525,20 @@ export default function Explorer3DView({
 
           {/* Scenario Status + What-If Toggle */}
           <div className="flex flex-wrap items-center gap-2">
-            {activeSnapshot && (
+            {(scenarioResult?.scenario || activeSnapshot) && (
               <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-[11px] font-mono text-slate-200">
                 <span className="text-slate-400">H:</span>
-                <strong>{activeSnapshot.hazardScore.toFixed(2)}</strong>
-                <span className="text-cyan-300">({activeSnapshot.riskClass})</span>
+                <strong>
+                  {(scenarioResult?.scenario?.hazardScore ?? activeSnapshot.hazardScore).toFixed(2)}
+                </strong>
+                <span className={scenarioResult ? 'text-amber-300' : 'text-cyan-300'}>
+                  ({scenarioResult?.scenario?.riskClass ?? activeSnapshot.riskClass})
+                </span>
+                {scenarioResult && (
+                  <span className="text-amber-300">
+                    Δ {(scenarioResult.hazardDelta >= 0 ? '+' : '') + scenarioResult.hazardDelta.toFixed(2)}
+                  </span>
+                )}
               </span>
             )}
             <button
@@ -554,6 +607,15 @@ export default function Explorer3DView({
                 }}
                 className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] font-mono text-cyan-300"
               />
+              {activeSnapshot?.factors?.rain24hMm != null && (
+                <span className="hidden sm:inline font-mono text-[10px] text-slate-400">
+                  (Live {activeSnapshot.factors.rain24hMm}mm → Sim{' '}
+                  <strong className="text-cyan-300">
+                    {Math.max(0, +(activeSnapshot.factors.rain24hMm + Number(rainDelta)).toFixed(1))}mm
+                  </strong>
+                  )
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -930,9 +992,19 @@ export default function Explorer3DView({
               <div className="flex justify-between">
                 <span className="text-slate-400">Area Hazard H(x,t)</span>
                 <span className="font-bold text-white">
-                  {activeSnapshot.hazardScore.toFixed(2)} ({activeSnapshot.riskClass})
+                  {(scenarioResult?.scenario?.hazardScore ?? activeSnapshot.hazardScore).toFixed(2)} (
+                  {scenarioResult?.scenario?.riskClass ?? activeSnapshot.riskClass})
                 </span>
               </div>
+              {scenarioResult && (
+                <div className="flex justify-between text-amber-300">
+                  <span>Scenario Δ vs Baseline</span>
+                  <span className="font-mono font-bold">
+                    {scenarioResult.baseline.hazardScore.toFixed(2)} → {scenarioResult.scenario.hazardScore.toFixed(2)} (
+                    {(scenarioResult.hazardDelta >= 0 ? '+' : '') + scenarioResult.hazardDelta.toFixed(2)})
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-slate-400">Data Confidence</span>
                 <span className="font-semibold text-cyan-300">
